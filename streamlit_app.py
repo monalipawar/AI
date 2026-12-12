@@ -13,7 +13,7 @@ try:
 except ImportError:
     from chatbot import ChatBot, try_math
 
-MODEL = "gemini-3.8-flash"   # change here if Google renames or retires the model
+MODEL = "gemini-3.8-lite"   # change here if Google renames or retires the model
 MAX_TOKENS = 600             # shorter cap = faster replies
 HISTORY_LIMIT = 12           # fewer past messages sent = faster replies
 SYSTEM_PROMPT = (
