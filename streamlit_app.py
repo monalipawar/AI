@@ -14,11 +14,11 @@ except ImportError:
     from chatbot import ChatBot, try_math
 
 MODEL = "gemini-3.8-flash"   # change here if Google renames or retires the model
-MAX_TOKENS = 1000            # caps the length of each reply
-HISTORY_LIMIT = 20           # only the last N messages are sent each turn
+MAX_TOKENS = 600             # shorter cap = faster replies
+HISTORY_LIMIT = 12           # fewer past messages sent = faster replies
 SYSTEM_PROMPT = (
     "You are a friendly, helpful AI assistant in a small web chat app. "
-    "Keep answers clear and reasonably concise."
+    "Answer directly and briefly (a few sentences) unless the user asks for detail."
 )
 
 st.set_page_config(page_title="AI Chatbot", page_icon="💬")
@@ -39,7 +39,11 @@ if api_key:
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
+    @st.cache_resource
+    def get_client(key):
+        return genai.Client(api_key=key)  # created once, reused for every message
+
+    client = get_client(api_key)
     st.caption(f"Powered by Gemini ({MODEL}).")
 else:
     client = None
@@ -74,15 +78,33 @@ def gemini_reply_stream():
         )
         for m in history
     ]
-    stream = client.models.generate_content_stream(
-        model=MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(
+    def open_stream(fast):
+        config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             max_output_tokens=MAX_TOKENS,
-        ),
-    )
-    for chunk in stream:
+            # Minimal "thinking" gives much quicker first words for a chat app.
+            thinking_config=(
+                types.ThinkingConfig(thinking_level="MINIMAL") if fast else None
+            ),
+        )
+        return client.models.generate_content_stream(
+            model=MODEL, contents=contents, config=config
+        )
+
+    try:
+        stream = open_stream(fast=True)
+        first = next(iter(stream), None)  # surfaces unsupported-setting errors early
+        chunks = [first] if first is not None else []
+        chunks_iter = iter(stream)
+    except Exception:
+        # This model may not accept the thinking setting; retry with defaults.
+        stream = open_stream(fast=False)
+        chunks, chunks_iter = [], iter(stream)
+
+    for chunk in chunks:
+        if chunk.text:
+            yield chunk.text
+    for chunk in chunks_iter:
         if chunk.text:
             yield chunk.text
 
