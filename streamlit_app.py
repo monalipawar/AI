@@ -162,6 +162,17 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 .side-sub { color: var(--muted); font-size: .85rem; margin-bottom: 1rem; }
 .stButton > button p { color: inherit !important; }
 
+/* Chat list in the sidebar */
+.chats-label { text-transform: uppercase; letter-spacing: .08em; font-size: .7rem; margin-top: 1.3rem; }
+[class*="st-key-chat_"] button { justify-content: flex-start; text-align: left; padding: .55rem .8rem; }
+[class*="st-key-chat_"] button p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[class*="st-key-del_"] button { padding: .55rem 0; opacity: .55; min-width: 0; }
+[class*="st-key-del_"] button:hover { opacity: 1; border-color: #ff6b8b; box-shadow: 0 0 0 1px rgba(255,107,139,.35), 0 8px 28px rgba(255,107,139,.18); }
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
+  background: linear-gradient(135deg, rgba(139,92,255,.38), rgba(56,232,255,.14)) !important;
+  border-color: var(--violet) !important; color: #fff !important;
+}
+
 /* Alerts */
 [data-testid="stAlert"], [data-testid="stAlertContainer"] {
   border-radius: 14px; border: 1px solid rgba(255, 179, 71, 0.3);
@@ -232,23 +243,77 @@ if client is None:
         "Add GEMINI_API_KEY under Settings -> Secrets to enable the AI."
     )
 
-if "bot" not in st.session_state:
-    st.session_state.bot = ChatBot()
-if "messages" not in st.session_state:
-    st.session_state.messages = [{"role": "assistant", "content": GREETING}]
+# --------------------------------------------------------------------------
+# Multiple chats (kept in this browser session; cleared when the page is refreshed)
+# --------------------------------------------------------------------------
+
+MAX_CHATS = 30       # oldest chats are dropped beyond this, so memory stays bounded
+DEFAULT_TITLE = "New chat"
+
+
+def short(text, n=26):
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def new_chat():
+    chats = st.session_state.chats
+    st.session_state.next_id += 1
+    cid = st.session_state.next_id
+    chats[cid] = {
+        "title": DEFAULT_TITLE,
+        "messages": [{"role": "assistant", "content": GREETING}],
+        "bot": ChatBot(),  # each chat has its own memory for the offline bot
+    }
+    st.session_state.current = cid
+    while len(chats) > MAX_CHATS:
+        oldest = next(iter(chats))
+        if oldest == cid:
+            break
+        del chats[oldest]
+
+
+if "chats" not in st.session_state:
+    st.session_state.chats = {}
+    st.session_state.next_id = 0
+    new_chat()
+
+chat = st.session_state.chats[st.session_state.current]
+messages = chat["messages"]
+
+# Read the input first: the starter chips hide as soon as a message is sent,
+# and the chat gets its title from the first message before the sidebar is drawn.
+typed = st.chat_input("Message Nova...")
+prompt = typed or st.session_state.pop("queued", None)
+if prompt and chat["title"] == DEFAULT_TITLE:
+    chat["title"] = short(prompt)
 
 # Sidebar is drawn before the reply is typed out, so it doesn't look faded meanwhile.
 with st.sidebar:
     st.markdown('<div class="side-title">🛰️ Nova AI</div>', unsafe_allow_html=True)
-    st.markdown('<div class="side-sub">Conversation controls</div>', unsafe_allow_html=True)
-    if st.button("✨ New chat"):
-        st.session_state.messages = [{"role": "assistant", "content": GREETING}]
-        st.session_state.bot = ChatBot()
+    if st.button("✨ New chat", key="new_chat"):
+        if len(messages) > 1:  # don't pile up empty chats
+            new_chat()
         st.rerun()
 
-# Read the input first so the starter chips can hide as soon as a message is sent.
-typed = st.chat_input("Message Nova...")
-prompt = typed or st.session_state.pop("queued", None)
+    st.markdown('<div class="side-sub chats-label">Your chats</div>', unsafe_allow_html=True)
+    for cid in reversed(list(st.session_state.chats)):  # newest first
+        c = st.session_state.chats[cid]
+        row = st.columns([5, 1], gap="small")
+        is_current = cid == st.session_state.current
+        if row[0].button(
+            f"💬 {c['title']}", key=f"chat_{cid}",
+            type="primary" if is_current else "secondary",
+        ):
+            st.session_state.current = cid
+            st.rerun()
+        if row[1].button("🗑", key=f"del_{cid}"):
+            del st.session_state.chats[cid]
+            if not st.session_state.chats:
+                new_chat()
+            elif st.session_state.current == cid:
+                st.session_state.current = next(reversed(st.session_state.chats))
+            st.rerun()
 
 USER_MARK = '<span class="user-msg"></span>'  # lets CSS style user bubbles
 
@@ -260,11 +325,11 @@ def show(role, content):
         st.markdown(content)  # message text itself is never rendered as raw HTML
 
 
-for msg in st.session_state.messages:
+for msg in messages:
     show(msg["role"], msg["content"])
 
 # Starter prompts, shown only before the conversation begins.
-if len(st.session_state.messages) == 1 and not prompt:
+if len(messages) == 1 and not prompt:
     cols = st.columns(2)
     for i, text in enumerate(SUGGESTIONS):
         if cols[i % 2].button(text, key=f"sugg{i}"):
@@ -274,7 +339,7 @@ if len(st.session_state.messages) == 1 and not prompt:
 
 def gemini_reply_stream():
     """Yield the reply text piece by piece."""
-    history = [m for m in st.session_state.messages if m["content"]]
+    history = [m for m in messages if m["content"]]
     history = history[-HISTORY_LIMIT:]
     # The conversation must start with a user message.
     while history and history[0]["role"] != "user":
@@ -367,7 +432,7 @@ def _finish_reason(chunk):
 
 
 if prompt:
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": prompt})
     show("user", prompt)
 
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
@@ -376,7 +441,7 @@ if prompt:
             if math_answer is not None:
                 answer = type_out([math_answer], thinking=False)
             elif client is None:
-                answer = type_out([st.session_state.bot.reply(prompt)], thinking=False)
+                answer = type_out([chat["bot"].reply(prompt)], thinking=False)
             else:
                 answer = type_out(gemini_reply_stream())
             if not answer:
@@ -389,4 +454,4 @@ if prompt:
             )
             st.error(answer)
 
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+    messages.append({"role": "assistant", "content": answer})
