@@ -14,7 +14,7 @@ except ImportError:
     from chatbot import ChatBot, try_math
 
 MODEL = "gemini-3.8-flash"   # change here if Google renames or retires the model
-MAX_TOKENS = 50              # shorter cap = faster replies
+MAX_TOKENS = 2048            # max length of a reply; too low cuts answers off mid-sentence
 HISTORY_LIMIT = 12           # fewer past messages sent = faster replies
 SYSTEM_PROMPT = (
     "You are a friendly, helpful AI assistant in a small web chat app. "
@@ -101,12 +101,26 @@ def gemini_reply_stream():
         stream = open_stream(fast=False)
         chunks, chunks_iter = [], iter(stream)
 
+    finish = None
     for chunk in chunks:
         if chunk.text:
             yield chunk.text
+        finish = _finish_reason(chunk) or finish
     for chunk in chunks_iter:
         if chunk.text:
             yield chunk.text
+        finish = _finish_reason(chunk) or finish
+
+    # If the model hit the length cap, say so instead of silently stopping.
+    if finish and "MAX_TOKENS" in str(finish):
+        yield "\n\n*(Reply was cut off at the length limit. Ask me to continue.)*"
+
+
+def _finish_reason(chunk):
+    try:
+        return chunk.candidates[0].finish_reason
+    except Exception:
+        return None
 
 
 if prompt := st.chat_input("Type a message..."):
