@@ -1,10 +1,11 @@
-"""Streamlit chat app powered by the Gemini API.
+"""Streamlit chat app powered by the Gemini API, with a futuristic UI.
 
 Falls back to the rule-based bot in Chatbot.py when no API key is configured.
 Set GEMINI_API_KEY in Streamlit Cloud: Settings -> Secrets.
 """
 
 import os
+import time
 
 import streamlit as st
 
@@ -20,9 +21,174 @@ SYSTEM_PROMPT = (
     "You are a friendly, helpful AI assistant in a small web chat app. "
     "Answer directly and briefly (a few sentences) unless the user asks for detail."
 )
+GREETING = "Systems online. Ask me anything."
+AVATARS = {"user": "🧑‍🚀", "assistant": "🛰️"}
+SUGGESTIONS = [
+    "Explain black holes simply",
+    "Write a short poem about the ocean",
+    "Give me 3 healthy dinner ideas",
+    "What is 24 * (7 + 5)?",
+]
 
-st.set_page_config(page_title="AI Chatbot", page_icon="💬")
-st.title("💬 AI Chatbot")
+st.set_page_config(page_title="Nova AI", page_icon="🛰️", layout="centered")
+
+# --------------------------------------------------------------------------
+# Styling
+# --------------------------------------------------------------------------
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap');
+
+:root {
+  --bg: #060914;
+  --panel: rgba(255, 255, 255, 0.045);
+  --panel-border: rgba(140, 160, 255, 0.18);
+  --cyan: #38e8ff;
+  --violet: #8b5cff;
+  --pink: #ff4fd8;
+  --text: #e8ecff;
+  --muted: #8f9bc7;
+}
+
+html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inter', system-ui, sans-serif; }
+/* Force readable colors even if the viewer's Streamlit theme is light */
+.stApp, .stApp p, .stApp li, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+.stApp strong, .stApp em, .stApp td, .stApp th, [data-testid="stMarkdownContainer"] { color: var(--text); }
+[data-testid="stChatMessage"], [data-testid="stChatMessage"] p, [data-testid="stChatMessage"] li,
+[data-testid="stChatMessage"] strong, [data-testid="stChatMessage"] em,
+[data-testid="stChatMessage"] h1, [data-testid="stChatMessage"] h2, [data-testid="stChatMessage"] h3 { color: var(--text) !important; }
+.stApp a { color: var(--cyan); }
+/* Avatar tile: first child of each message */
+[data-testid="stChatMessage"] > div:first-child {
+  background: rgba(255,255,255,.07) !important; border: 1px solid var(--panel-border); border-radius: 14px !important;
+}
+/* Keep Streamlit's icon font so icons don't turn into words */
+[data-testid="stIconMaterial"], .material-symbols-rounded { font-family: "Material Symbols Rounded" !important; }
+
+/* Animated aurora background */
+.stApp {
+  background:
+    radial-gradient(900px 500px at 12% -10%, rgba(139, 92, 255, 0.28), transparent 60%),
+    radial-gradient(800px 500px at 95% 5%, rgba(56, 232, 255, 0.18), transparent 60%),
+    radial-gradient(700px 500px at 50% 110%, rgba(255, 79, 216, 0.14), transparent 60%),
+    var(--bg);
+  background-attachment: fixed;
+  color: var(--text);
+}
+
+/* Hide default Streamlit chrome */
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"] { display: none !important; }
+[data-testid="stHeader"] { background: transparent; }
+.block-container { padding-top: 2.2rem; padding-bottom: 7rem; max-width: 820px; }
+
+/* Hero header */
+.hero { text-align: center; margin: 0 0 1.4rem 0; animation: fadeUp .8s ease both; }
+.hero h1 {
+  font-family: 'Space Grotesk', sans-serif; font-weight: 700;
+  font-size: clamp(2.2rem, 6vw, 3.4rem); letter-spacing: -0.02em; margin: 0;
+  background: linear-gradient(100deg, var(--cyan), var(--violet), var(--pink), var(--violet), var(--cyan));
+  background-size: 200% auto; -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; animation: shimmer 6s linear infinite;
+}
+.hero p { color: var(--muted); margin: .35rem 0 0 0; font-size: .98rem; }
+.pill {
+  display: inline-flex; align-items: center; gap: .5rem; margin-top: .9rem;
+  padding: .3rem .85rem; border-radius: 999px; font-size: .78rem; color: var(--muted);
+  background: var(--panel); border: 1px solid var(--panel-border); backdrop-filter: blur(10px);
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: #3dffa0;
+       box-shadow: 0 0 10px #3dffa0; animation: pulse 2s ease-in-out infinite; }
+.dot.off { background: #ffb347; box-shadow: 0 0 10px #ffb347; }
+
+/* Chat bubbles: glass cards that fade in */
+[data-testid="stChatMessage"] {
+  background: var(--panel); border: 1px solid var(--panel-border);
+  border-radius: 18px; padding: 1rem 1.15rem; margin-bottom: .9rem;
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.28);
+  animation: fadeUp .45s cubic-bezier(.2,.8,.2,1) both;
+  transition: border-color .25s ease, transform .25s ease;
+}
+[data-testid="stChatMessage"]:hover { border-color: rgba(56, 232, 255, 0.4); }
+[data-testid="stChatMessage"] p { line-height: 1.65; }
+[data-testid="stChatMessage"] code { color: var(--cyan); background: rgba(56,232,255,.08); border-radius: 6px; }
+
+/* User messages get a violet-to-cyan accent */
+[data-testid="stChatMessage"]:has(.user-msg) {
+  background: linear-gradient(135deg, rgba(139,92,255,.22), rgba(56,232,255,.08));
+  border-color: rgba(139, 92, 255, 0.4);
+}
+/* The marker itself is invisible and takes no space */
+[data-testid="stElementContainer"]:has(.user-msg) { display: none; }
+
+/* Starter prompt chips */
+.stButton, [data-testid="stButton"],
+[data-testid="stColumn"] [data-testid="stElementContainer"],
+[data-testid="stSidebar"] [data-testid="stElementContainer"]:has(.stButton) { width: 100% !important; }
+.stButton > button {
+  width: 100%; border-radius: 14px; border: 1px solid var(--panel-border);
+  background: var(--panel) !important; color: var(--text) !important; padding: .7rem 1rem; font-weight: 500;
+  backdrop-filter: blur(10px); transition: all .25s ease;
+}
+.stButton > button:hover {
+  border-color: var(--cyan); color: #fff; transform: translateY(-2px);
+  box-shadow: 0 0 0 1px rgba(56,232,255,.35), 0 8px 28px rgba(56,232,255,.18);
+}
+.stButton > button:active { transform: translateY(0); }
+
+/* Chat input: glowing pill */
+[data-testid="stBottom"], [data-testid="stBottom"] > div { background: transparent !important; }
+[data-testid="stChatInput"] {
+  background: rgba(12, 17, 40, 0.85); border: 1px solid var(--panel-border);
+  border-radius: 20px; backdrop-filter: blur(16px);
+  box-shadow: 0 10px 40px rgba(0,0,0,.45); transition: box-shadow .3s ease, border-color .3s ease;
+}
+[data-testid="stChatInput"]:focus-within {
+  border-color: var(--violet);
+  box-shadow: 0 0 0 1px var(--violet), 0 0 36px rgba(139, 92, 255, 0.45);
+}
+[data-testid="stChatInput"], [data-testid="stChatInput"] > div { background: rgba(12, 17, 40, 0.92) !important; }
+[data-testid="stChatInput"] textarea { color: var(--text) !important; background: transparent !important; caret-color: var(--cyan); }
+[data-testid="stChatInput"] textarea::placeholder { color: var(--muted) !important; opacity: 1; }
+[data-testid="stChatInput"] button { background: linear-gradient(135deg, var(--violet), var(--cyan)); border: 0; }
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: rgba(8, 12, 30, 0.75); border-right: 1px solid var(--panel-border);
+  backdrop-filter: blur(18px);
+}
+.side-title { font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 1.15rem; margin-bottom: .2rem; color: var(--text); }
+.side-sub { color: var(--muted); font-size: .85rem; margin-bottom: 1rem; }
+.stButton > button p { color: inherit !important; }
+
+/* Alerts */
+[data-testid="stAlert"], [data-testid="stAlertContainer"] {
+  border-radius: 14px; border: 1px solid rgba(255, 179, 71, 0.3);
+  background: rgba(255, 179, 71, 0.07) !important; color: #ffd9a0 !important;
+  backdrop-filter: blur(10px);
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 10px; }
+::-webkit-scrollbar-thumb { background: linear-gradient(var(--violet), var(--cyan)); border-radius: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* "Thinking..." dots while waiting for the first words */
+.thinking { color: var(--muted); font-style: italic; }
+.thinking span { animation: blink 1.2s infinite; }
+.thinking span:nth-child(2) { animation-delay: .2s; }
+.thinking span:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .15; } 40% { opacity: 1; } }
+
+@keyframes fadeUp { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes shimmer { to { background-position: 200% center; } }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 def get_api_key():
@@ -44,9 +210,23 @@ if api_key:
         return genai.Client(api_key=key)  # created once, reused for every message
 
     client = get_client(api_key)
-    st.caption(f"Powered by Gemini ({MODEL}).")
+    status_html = f'<span class="dot"></span>Online · {MODEL}'
 else:
     client = None
+    status_html = '<span class="dot off"></span>Offline mode · rule-based bot'
+
+st.markdown(
+    f"""
+    <div class="hero">
+      <h1>Nova AI</h1>
+      <p>Your assistant from the future. Ask anything.</p>
+      <span class="pill">{status_html}</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if client is None:
     st.warning(
         "No API key found, so this is running the simple rule-based bot. "
         "Add GEMINI_API_KEY under Settings -> Secrets to enable the AI."
@@ -55,13 +235,41 @@ else:
 if "bot" not in st.session_state:
     st.session_state.bot = ChatBot()
 if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {"role": "assistant", "content": "Hi! Ask me anything."}
-    ]
+    st.session_state.messages = [{"role": "assistant", "content": GREETING}]
+
+# Sidebar is drawn before the reply is typed out, so it doesn't look faded meanwhile.
+with st.sidebar:
+    st.markdown('<div class="side-title">🛰️ Nova AI</div>', unsafe_allow_html=True)
+    st.markdown('<div class="side-sub">Conversation controls</div>', unsafe_allow_html=True)
+    if st.button("✨ New chat"):
+        st.session_state.messages = [{"role": "assistant", "content": GREETING}]
+        st.session_state.bot = ChatBot()
+        st.rerun()
+
+# Read the input first so the starter chips can hide as soon as a message is sent.
+typed = st.chat_input("Message Nova...")
+prompt = typed or st.session_state.pop("queued", None)
+
+USER_MARK = '<span class="user-msg"></span>'  # lets CSS style user bubbles
+
+
+def show(role, content):
+    with st.chat_message(role, avatar=AVATARS[role]):
+        if role == "user":
+            st.markdown(USER_MARK, unsafe_allow_html=True)
+        st.markdown(content)  # message text itself is never rendered as raw HTML
+
 
 for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+    show(msg["role"], msg["content"])
+
+# Starter prompts, shown only before the conversation begins.
+if len(st.session_state.messages) == 1 and not prompt:
+    cols = st.columns(2)
+    for i, text in enumerate(SUGGESTIONS):
+        if cols[i % 2].button(text, key=f"sugg{i}"):
+            st.session_state.queued = text
+            st.rerun()
 
 
 def gemini_reply_stream():
@@ -78,6 +286,7 @@ def gemini_reply_stream():
         )
         for m in history
     ]
+
     def open_stream(fast):
         config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
@@ -116,6 +325,40 @@ def gemini_reply_stream():
         yield "\n\n*(Reply was cut off at the length limit. Ask me to continue.)*"
 
 
+TYPE_STEP = 4        # characters shown per update
+TYPE_DELAY = 0.015   # seconds between updates (~250 characters per second)
+
+
+def smooth(pieces):
+    """Re-slice text into small pieces with a short pause, so it types out
+    evenly even when the API sends big chunks at once."""
+    for piece in pieces:
+        n = len(piece)
+        step = max(TYPE_STEP, n // 60)  # very long chunks speed up so we never lag behind
+        for i in range(0, n, step):
+            yield piece[i:i + step]
+            time.sleep(TYPE_DELAY)
+
+
+def type_out(pieces, thinking=True):
+    """Show text appearing letter by letter with a blinking cursor.
+    Returns the full text. If it fails midway, the exception propagates."""
+    box = st.empty()
+    if thinking:
+        box.markdown('<span class="thinking">Thinking<span>.</span><span>.</span><span>.</span></span>',
+                     unsafe_allow_html=True)
+    full = ""
+    try:
+        for piece in smooth(pieces):
+            full += piece
+            box.markdown(full + " ▌")
+    except Exception:
+        box.markdown(full) if full else box.empty()
+        raise
+    box.markdown(full)  # final text without the cursor
+    return full
+
+
 def _finish_reason(chunk):
     try:
         return chunk.candidates[0].finish_reason
@@ -123,38 +366,27 @@ def _finish_reason(chunk):
         return None
 
 
-if prompt := st.chat_input("Type a message..."):
+if prompt:
     st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+    show("user", prompt)
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         math_answer = try_math(prompt)  # instant and exact, no API call
-        if math_answer is not None:
-            answer = math_answer
-            st.markdown(answer)
-        elif client is None:
-            answer = st.session_state.bot.reply(prompt)
-            st.markdown(answer)
-        else:
-            try:
-                answer = st.write_stream(gemini_reply_stream())
-                if not answer:
-                    answer = "Sorry, I got an empty reply. Please try rephrasing."
-                    st.markdown(answer)
-            except Exception as exc:  # bad key, rate limit, network, etc.
-                answer = (
-                    "Sorry, I couldn't reach the AI right now "
-                    f"({type(exc).__name__}: {str(exc)[:200]})"
-                )
-                st.error(answer)
+        try:
+            if math_answer is not None:
+                answer = type_out([math_answer], thinking=False)
+            elif client is None:
+                answer = type_out([st.session_state.bot.reply(prompt)], thinking=False)
+            else:
+                answer = type_out(gemini_reply_stream())
+            if not answer:
+                answer = "Sorry, I got an empty reply. Please try rephrasing."
+                st.markdown(answer)
+        except Exception as exc:  # bad key, rate limit, network, etc.
+            answer = (
+                "Sorry, I couldn't reach the AI right now "
+                f"({type(exc).__name__}: {str(exc)[:200]})"
+            )
+            st.error(answer)
 
     st.session_state.messages.append({"role": "assistant", "content": answer})
-
-with st.sidebar:
-    if st.button("Clear chat"):
-        st.session_state.messages = [
-            {"role": "assistant", "content": "Hi! Ask me anything."}
-        ]
-        st.session_state.bot = ChatBot()
-        st.rerun()
