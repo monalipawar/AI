@@ -7,10 +7,12 @@ Chats live in your browser session only (nothing is saved on the server), so
 use "Export chat" to keep a conversation.
 """
 
+import base64
 import html
 import itertools
 import os
 import re
+import tempfile
 import time
 
 import streamlit as st
@@ -83,7 +85,102 @@ MIME_BY_EXT = {
 }
 MAX_FILE_BYTES = 10 * 1024 * 1024
 
-st.set_page_config(page_title="Nova AI", page_icon="🛰️", layout="centered")
+# Logo: drawn as SVG for the page, and a small PNG for the browser tab.
+LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cff"/><stop offset="1" stop-color="#38e8ff"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><path d="M32 10 L36.5 27.5 L54 32 L36.5 36.5 L32 54 L27.5 36.5 L10 32 L27.5 27.5 Z" fill="#fff"/><circle cx="48" cy="16" r="3.2" fill="#fff" opacity=".85"/></svg>'
+)
+LOGO_PNG = (
+    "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"
+)
+
+
+def tab_icon():
+    path = os.path.join(tempfile.gettempdir(), "nova_ai_icon.png")
+    if not os.path.exists(path):
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(LOGO_PNG))
+    return path
+
+
+def logo_html(size):
+    return LOGO_SVG.replace("<svg ", f'<svg width="{size}" height="{size}" style="vertical-align:middle" ', 1)
+
+st.set_page_config(page_title="Nova AI", page_icon=tab_icon(), layout="centered")
 
 st.session_state.setdefault("style", "Balanced")
 st.session_state.setdefault("speed", "Normal")
@@ -344,7 +441,6 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 /* Sidebar only: flat, warm and quiet, like Claude's */
 [data-testid="stSidebar"] { background: #1f1e1d !important; border-right: 1px solid rgba(222, 220, 209, .10); backdrop-filter: none; }
 [data-testid="stSidebar"] .side-title { font-family: 'Source Serif 4', Georgia, serif; font-weight: 500; font-size: 1.3rem; color: #faf9f5; margin-bottom: .6rem; }
-[data-testid="stSidebar"] .side-title::first-letter { color: #d97757; }
 [data-testid="stSidebar"] .chats-label { text-transform: none; letter-spacing: 0; font-size: .78rem; color: #a8a59b; margin: 1.1rem 0 .3rem .2rem; }
 [data-testid="stSidebar"] .pinned-label { color: #a8a59b; }
 [data-testid="stSidebar"] .stButton > button, [data-testid="stSidebar"] .stDownloadButton > button,
@@ -507,7 +603,7 @@ if prompt and chat["title"] == DEFAULT_TITLE:
 # --------------------------------------------------------------------------
 
 with st.sidebar:
-    st.markdown('<div class="side-title">✻ Nova AI</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="side-title">{logo_html(26)} Nova AI</div>', unsafe_allow_html=True)
     if st.button("✨ New chat", key="new_chat"):
         if len(messages) > 1:  # don't pile up empty chats
             new_chat()
@@ -620,6 +716,7 @@ else:
 st.markdown(
     f"""
     <div class="hero">
+      <div style="margin-bottom:.6rem">{logo_html(64)}</div>
       <h1>Nova AI</h1>
       <p>Your assistant from the future. Ask anything.</p>
       <span class="pill">{status_html}</span>
