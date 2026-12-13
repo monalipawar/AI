@@ -1,11 +1,14 @@
-"""Streamlit chat app powered by the Gemini API, with accounts and saved chats.
+"""Nova AI: a Streamlit chat app powered by the Gemini API.
 
 Streamlit Cloud -> Settings -> Secrets:
     GEMINI_API_KEY = "..."      (AI replies; without it the offline bot answers)
-    SUPABASE_URL   = "..."      (accounts + saved chats; without them it's guest-only)
-    SUPABASE_KEY   = "..."      (the Supabase *secret* key)
+
+Chats live in your browser session only (nothing is saved on the server), so
+use "Export chat" to keep a conversation.
 """
 
+import html
+import itertools
 import os
 import re
 import time
@@ -17,15 +20,38 @@ try:
 except ImportError:
     from chatbot import ChatBot, try_math
 
-try:
-    import db  # accounts + saved chats (needs db.py and SUPABASE_* secrets)
-except ImportError:
-    db = None
+# Model names come from https://ai.google.dev/gemini-api/docs/models.
+# If Google renames or retires one, edit it here. If the chosen model is busy or
+# rate-limited, the app automatically tries the others in this order.
+MODELS = {
+    "Gemini 3.8 Flash": "gemini-3.8-flash",
+    "Gemini 3.6 Flash": "gemini-3.6-flash",
+    "Gemini 3.5 Flash-Lite (lightest)": "gemini-3.5-flash-lite",
+    "Gemini 3.1 Flash-Lite": "gemini-3.1-flash-lite",
+}
+DEFAULT_MODEL = "Gemini 3.8 Flash"
+MODEL_ORDER = list(MODELS.values())
+MODEL_LABEL = {v: k for k, v in MODELS.items()}
 
-MODEL = "gemini-3.8-flash"   # change here if Google renames or retires the model
 MAX_TOKENS = 2048            # max length of a reply; too low cuts answers off mid-sentence
 HISTORY_LIMIT = 12           # fewer past messages sent = faster replies
-SYSTEM_BASE = "You are a friendly, helpful AI assistant in a small web chat app. "
+RETRIES = 3                  # tries per model before moving to the next one (waits 1s, 2s)
+
+PERSONAS = {  # per chat: the icon becomes the assistant's avatar
+    "Helpful Assistant": {"icon": "🛰️", "prompt": "You are a helpful, friendly, and concise assistant."},
+    "Creative Writer": {"icon": "🖋️", "prompt": "You are an imaginative creative writing assistant. Favor vivid, original language."},
+    "Code Helper": {"icon": "👩‍💻", "prompt": "You are a precise coding assistant. Give clear, correct code with brief explanations."},
+    "Study Buddy": {"icon": "📖", "prompt": "You are a patient tutor. Explain concepts step by step with simple examples."},
+}
+DEFAULT_PERSONA = "Helpful Assistant"
+
+NO_CURRENT_EVENTS_NOTE = (
+    " You do not have access to live web search or real-time data. "
+    "If asked about current events, today's news, live prices, sports scores, "
+    "or anything requiring up-to-date information beyond your training, "
+    "politely explain that you can't look up current information and offer "
+    "to help in another way instead of guessing."
+)
 STYLES = {  # Settings -> Reply style
     "Brief": "Keep answers very short: one to three sentences.",
     "Balanced": "Answer directly and briefly (a few sentences) unless the user asks for detail.",
@@ -34,16 +60,36 @@ STYLES = {  # Settings -> Reply style
 SPEEDS = {  # Settings -> Typing speed: (characters per update, seconds between updates)
     "Instant": (10**9, 0.0), "Fast": (8, 0.008), "Normal": (4, 0.015), "Slow": (2, 0.03),
 }
+THEMES = {  # name: (primary, secondary, accent)
+    "Nova Neon": ("#8b5cff", "#ff4fd8", "#38e8ff"),
+    "Nebula Purple": ("#a78bfa", "#f472b6", "#818cf8"),
+    "Aurora Green": ("#34d399", "#a3e635", "#22d3ee"),
+    "Solar Flare": ("#fb923c", "#f87171", "#fbbf24"),
+    "Deep Space": ("#60a5fa", "#818cf8", "#38bdf8"),
+    "Rose Comet": ("#fb7185", "#f472b6", "#e879f9"),
+}
 GREETING = "Systems online. Ask me anything."
-AVATARS = {"user": "🧑‍🚀", "assistant": "🛰️"}
+USER_AVATAR = "🧑‍🚀"
 SUGGESTIONS = [
-    "Explain black holes simply",
-    "Write a short poem about the ocean",
-    "Give me 3 healthy dinner ideas",
-    "What is 24 * (7 + 5)?",
+    "Explain black holes like I'm 10",
+    "Give me 3 dinner ideas using chicken",
+    "Help me write a polite follow-up email",
+    "What's a fun fact about space?",
 ]
+FILE_TYPES = ["png", "jpg", "jpeg", "webp", "pdf", "txt", "md", "csv"]
+MIME_BY_EXT = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp",
+    "pdf": "application/pdf", "txt": "text/plain", "md": "text/plain", "csv": "text/plain",
+}
+MAX_FILE_BYTES = 10 * 1024 * 1024
 
 st.set_page_config(page_title="Nova AI", page_icon="🛰️", layout="centered")
+
+st.session_state.setdefault("style", "Balanced")
+st.session_state.setdefault("speed", "Normal")
+st.session_state.setdefault("theme", "Nova Neon")
+if st.session_state.theme not in THEMES:
+    st.session_state.theme = "Nova Neon"
 
 # --------------------------------------------------------------------------
 # Styling
@@ -57,9 +103,6 @@ CSS = """
   --bg: #060914;
   --panel: rgba(255, 255, 255, 0.045);
   --panel-border: rgba(140, 160, 255, 0.18);
-  --cyan: #38e8ff;
-  --violet: #8b5cff;
-  --pink: #ff4fd8;
   --text: #e8ecff;
   --muted: #8f9bc7;
 }
@@ -82,9 +125,9 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 /* Animated aurora background */
 .stApp {
   background:
-    radial-gradient(900px 500px at 12% -10%, rgba(139, 92, 255, 0.28), transparent 60%),
-    radial-gradient(800px 500px at 95% 5%, rgba(56, 232, 255, 0.18), transparent 60%),
-    radial-gradient(700px 500px at 50% 110%, rgba(255, 79, 216, 0.14), transparent 60%),
+    radial-gradient(900px 500px at 12% -10%, rgba(var(--violet-rgb), 0.28), transparent 60%),
+    radial-gradient(800px 500px at 95% 5%, rgba(var(--cyan-rgb), 0.18), transparent 60%),
+    radial-gradient(700px 500px at 50% 110%, rgba(var(--pink-rgb), 0.14), transparent 60%),
     var(--bg);
   background-attachment: fixed;
   color: var(--text);
@@ -123,14 +166,14 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
   animation: fadeUp .45s cubic-bezier(.2,.8,.2,1) both;
   transition: border-color .25s ease, transform .25s ease;
 }
-[data-testid="stChatMessage"]:hover { border-color: rgba(56, 232, 255, 0.4); }
+[data-testid="stChatMessage"]:hover { border-color: rgba(var(--cyan-rgb), 0.4); }
 [data-testid="stChatMessage"] p { line-height: 1.65; }
-[data-testid="stChatMessage"] code { color: var(--cyan); background: rgba(56,232,255,.08); border-radius: 6px; }
+[data-testid="stChatMessage"] code { color: var(--cyan); background: rgba(var(--cyan-rgb),.08); border-radius: 6px; }
 
 /* User messages get a violet-to-cyan accent */
 [data-testid="stChatMessage"]:has(.user-msg) {
-  background: linear-gradient(135deg, rgba(139,92,255,.22), rgba(56,232,255,.08));
-  border-color: rgba(139, 92, 255, 0.4);
+  background: linear-gradient(135deg, rgba(var(--violet-rgb),.22), rgba(var(--cyan-rgb),.08));
+  border-color: rgba(var(--violet-rgb), 0.4);
 }
 /* The marker itself is invisible and takes no space */
 [data-testid="stElementContainer"]:has(.user-msg) { display: none; }
@@ -146,7 +189,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 }
 .stButton > button:hover {
   border-color: var(--cyan); color: #fff; transform: translateY(-2px);
-  box-shadow: 0 0 0 1px rgba(56,232,255,.35), 0 8px 28px rgba(56,232,255,.18);
+  box-shadow: 0 0 0 1px rgba(var(--cyan-rgb),.35), 0 8px 28px rgba(var(--cyan-rgb),.18);
 }
 .stButton > button:active { transform: translateY(0); }
 
@@ -159,7 +202,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 }
 [data-testid="stChatInput"]:focus-within {
   border-color: var(--violet);
-  box-shadow: 0 0 0 1px var(--violet), 0 0 36px rgba(139, 92, 255, 0.45);
+  box-shadow: 0 0 0 1px var(--violet), 0 0 36px rgba(var(--violet-rgb), 0.45);
 }
 [data-testid="stChatInput"], [data-testid="stChatInput"] > div { background: rgba(12, 17, 40, 0.92) !important; }
 [data-testid="stChatInput"] textarea { color: var(--text) !important; background: transparent !important; caret-color: var(--cyan); }
@@ -187,7 +230,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 }
 .stDownloadButton > button:hover, [data-testid="stPopover"] button:hover {
   border-color: var(--cyan); transform: translateY(-2px);
-  box-shadow: 0 0 0 1px rgba(56,232,255,.35), 0 8px 28px rgba(56,232,255,.18);
+  box-shadow: 0 0 0 1px rgba(var(--cyan-rgb),.35), 0 8px 28px rgba(var(--cyan-rgb),.18);
 }
 .stDownloadButton > button:disabled, .stButton > button:disabled { opacity: .4; transform: none; box-shadow: none; }
 .stDownloadButton > button p, [data-testid="stPopover"] button p { color: inherit !important; }
@@ -220,7 +263,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
   background: #0e1430 !important; border-radius: 12px;
 }
 [role="option"], [data-baseweb="popover"] li { color: var(--text) !important; background: transparent !important; }
-[role="option"]:hover, [role="option"][aria-selected="true"] { background: rgba(139, 92, 255, .28) !important; }
+[role="option"]:hover, [role="option"][aria-selected="true"] { background: rgba(var(--violet-rgb), .28) !important; }
 
 /* Tabs and form buttons in the log-in dialog */
 [role="tab"] p, [data-baseweb="tab"] p { color: var(--muted) !important; }
@@ -246,9 +289,34 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 [class*="st-key-del_"] button { padding: .55rem 0; opacity: .55; min-width: 0; }
 [class*="st-key-del_"] button:hover { opacity: 1; border-color: #ff6b8b; box-shadow: 0 0 0 1px rgba(255,107,139,.35), 0 8px 28px rgba(255,107,139,.18); }
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
-  background: linear-gradient(135deg, rgba(139,92,255,.38), rgba(56,232,255,.14)) !important;
+  background: linear-gradient(135deg, rgba(var(--violet-rgb),.38), rgba(var(--cyan-rgb),.14)) !important;
   border-color: var(--violet) !important; color: #fff !important;
 }
+
+
+/* Pin button, attachments, fallback note, message toolbars */
+[class*="st-key-pin_"] button { padding: .55rem 0; opacity: .6; min-width: 0; }
+[class*="st-key-pin_"] button:hover { opacity: 1; }
+.pinned-label { color: var(--muted); font-size: .72rem; margin: .5rem 0 .2rem .1rem; }
+.attach-tag, .fallback-note {
+  display: inline-flex; align-items: center; gap: .35rem; margin-top: .45rem; padding: .15rem .7rem;
+  border-radius: 999px; font-size: .75rem;
+}
+.attach-tag { background: rgba(var(--pink-rgb), .14); border: 1px solid rgba(var(--pink-rgb), .45); color: var(--text); }
+.fallback-note { background: rgba(var(--cyan-rgb), .10); border: 1px solid rgba(var(--cyan-rgb), .35); color: var(--text); }
+[class*="st-key-regen_"] button, [class*="st-key-editbtn_"] button, [class*="st-key-save_edit_"] button,
+[class*="st-key-cancel_edit_"] button, [data-testid="stChatMessage"] [data-testid="stPopover"] button {
+  padding: .3rem .7rem; font-size: .82rem; border-radius: 12px; min-height: 0;
+}
+[data-testid="stChatMessage"] [data-testid="stPopover"] button { opacity: .85; }
+
+/* Code blocks and the edit box stay dark in any theme */
+[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code { background: rgba(255,255,255,.06) !important; color: var(--text) !important; }
+[data-testid="stTextArea"] textarea, [data-testid="stTextAreaRootElement"] {
+  background: rgba(255,255,255,.06) !important; color: var(--text) !important; -webkit-text-fill-color: var(--text) !important;
+  border-radius: 12px !important;
+}
+[data-testid="stTextAreaRootElement"] { border: 1px solid var(--panel-border) !important; }
 
 /* Alerts */
 [data-testid="stAlert"], [data-testid="stAlertContainer"] {
@@ -273,10 +341,55 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 @keyframes shimmer { to { background-position: 200% center; } }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
+/* Sidebar only: flat, warm and quiet, like Claude's */
+[data-testid="stSidebar"] { background: #1f1e1d !important; border-right: 1px solid rgba(222, 220, 209, .10); backdrop-filter: none; }
+[data-testid="stSidebar"] .side-title { font-family: 'Source Serif 4', Georgia, serif; font-weight: 500; font-size: 1.3rem; color: #faf9f5; margin-bottom: .6rem; }
+[data-testid="stSidebar"] .side-title::first-letter { color: #d97757; }
+[data-testid="stSidebar"] .chats-label { text-transform: none; letter-spacing: 0; font-size: .78rem; color: #a8a59b; margin: 1.1rem 0 .3rem .2rem; }
+[data-testid="stSidebar"] .pinned-label { color: #a8a59b; }
+[data-testid="stSidebar"] .stButton > button, [data-testid="stSidebar"] .stDownloadButton > button,
+[data-testid="stSidebar"] [data-testid="stPopover"] button {
+  width: 100% !important; background: transparent !important; border: 0 !important; box-shadow: none !important; backdrop-filter: none;
+  color: #e8e6dc !important; border-radius: 8px; padding: .5rem .7rem; font-weight: 400;
+  justify-content: flex-start; text-align: left; transform: none !important;
+}
+[data-testid="stSidebar"] .stButton > button:hover, [data-testid="stSidebar"] .stDownloadButton > button:hover,
+[data-testid="stSidebar"] [data-testid="stPopover"] button:hover {
+  background: rgba(255, 255, 255, .07) !important; color: #faf9f5 !important; box-shadow: none !important; transform: none !important;
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: rgba(255, 255, 255, .10) !important; color: #faf9f5 !important; border: 0 !important; }
+[data-testid="stSidebar"] button > div, [data-testid="stSidebar"] button [data-testid="stMarkdownContainer"] { justify-content: flex-start !important; text-align: left !important; width: 100%; }
+[data-testid="stSidebar"] [class*="st-key-pin_"] button > div, [data-testid="stSidebar"] [class*="st-key-del_"] button > div { justify-content: center !important; text-align: center !important; }
+[data-testid="stSidebar"] [data-testid="stPopover"] button { border: 0 !important; }
+[data-testid="stSidebar"] [data-testid="stPopover"] button > div { flex-wrap: nowrap !important; justify-content: space-between !important; gap: .4rem; }
+[data-testid="stSidebar"] [data-testid="stPopover"] button p { white-space: nowrap; }
+[data-testid="stSidebar"] .st-key-new_chat button { color: #d97757 !important; font-weight: 500; }
+[data-testid="stSidebar"] .st-key-new_chat button:hover { background: rgba(217, 119, 87, .14) !important; color: #e58e6e !important; }
+[data-testid="stSidebar"] [class*="st-key-pin_"] button, [data-testid="stSidebar"] [class*="st-key-del_"] button { opacity: .35; padding: .5rem 0; justify-content: center; }
+[data-testid="stSidebar"] [class*="st-key-pin_"] button:hover, [data-testid="stSidebar"] [class*="st-key-del_"] button:hover { opacity: 1; }
+[data-testid="stSidebar"] [class*="st-key-del_"] button:hover { background: rgba(255, 107, 139, .14) !important; }
+[data-testid="stSidebar"] [data-testid="stTextInputRootElement"] { background: rgba(255, 255, 255, .06) !important; border: 1px solid transparent !important; border-radius: 10px !important; }
+[data-testid="stSidebar"] [data-testid="stTextInputRootElement"]:focus-within { border-color: rgba(217, 119, 87, .6) !important; box-shadow: none; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] * { color: #8d8a80 !important; }
+
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 """
-st.markdown(CSS, unsafe_allow_html=True)
+
+
+def theme_css(name):
+    primary, secondary, accent = THEMES[name]
+
+    def rgb(h):
+        return ", ".join(str(int(h[i:i + 2], 16)) for i in (1, 3, 5))
+
+    return (f"<style>:root{{--violet:{primary};--pink:{secondary};--cyan:{accent};"
+            f"--violet-rgb:{rgb(primary)};--pink-rgb:{rgb(secondary)};--cyan-rgb:{rgb(accent)};}}</style>")
+
+
+# --------------------------------------------------------------------------
+# AI client
+# --------------------------------------------------------------------------
 
 
 def get_api_key():
@@ -298,9 +411,210 @@ if api_key:
         return genai.Client(api_key=key)  # created once, reused for every message
 
     client = get_client(api_key)
-    status_html = f'<span class="dot"></span>Online · {MODEL}'
 else:
     client = None
+
+# --------------------------------------------------------------------------
+# Chats: kept in memory for this browser session only
+# --------------------------------------------------------------------------
+
+MAX_CHATS = 30       # most recent chats kept in the sidebar, so memory stays bounded
+DEFAULT_TITLE = "New chat"
+GREETING_MSG = {"role": "assistant", "content": GREETING}
+
+
+def short(text, n=26):
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def new_chat():
+    chats = st.session_state.chats
+    cur = chats.get(st.session_state.get("current"))  # new chats inherit the current persona + model
+    st.session_state.next_id += 1
+    cid = st.session_state.next_id
+    chats[cid] = {
+        "title": DEFAULT_TITLE,
+        "auto_title": True,   # False once the user renames it
+        "messages": [dict(GREETING_MSG)],
+        "bot": ChatBot(),     # each chat has its own memory for the offline bot
+        "pinned": False,
+        "persona": cur["persona"] if cur else DEFAULT_PERSONA,
+        "model": cur["model"] if cur else DEFAULT_MODEL,
+        "editing": False,
+    }
+    st.session_state.current = cid
+    while len(chats) > MAX_CHATS:  # drop the oldest chat that isn't pinned
+        victims = [k for k, v in chats.items() if k != cid and not v["pinned"]]
+        if not victims:
+            break
+        del chats[victims[0]]
+
+
+def reset_chats():
+    st.session_state.chats = {}
+    st.session_state.next_id = 0
+    new_chat()
+
+
+def chat_markdown(c):
+    lines = [f"# {c['title']}", ""]
+    for m in c["messages"]:
+        lines.append(f"**{'You' if m['role'] == 'user' else 'Nova'}:** {m['content']}")
+        if m.get("file"):
+            lines.append(f"*(attached: {m['file']['name']})*")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def read_upload(f):
+    data = f.getvalue()
+    if len(data) > MAX_FILE_BYTES:
+        st.toast("That file is over 10 MB, so it wasn't attached.", icon="⚠️")
+        return None
+    ext = f.name.rsplit(".", 1)[-1].lower()
+    return {"name": f.name, "mime": MIME_BY_EXT.get(ext) or f.type or "application/octet-stream", "data": data}
+
+
+def estimate_tokens(msgs):
+    return sum(len(m["content"]) // 4 for m in msgs[1:])  # rough: ~4 characters per token
+
+
+if "chats" not in st.session_state:
+    reset_chats()
+
+chat = st.session_state.chats[st.session_state.current]
+messages = chat["messages"]
+cid = st.session_state.current
+
+# Read the input first: the starter chips hide as soon as a message is sent,
+# and the chat gets its title from the first message before the sidebar is drawn.
+typed = st.chat_input("Message Nova...", accept_file=bool(client), file_type=FILE_TYPES)
+prompt, upload = None, None
+if typed:
+    text = (getattr(typed, "text", typed) or "").strip()
+    files = getattr(typed, "files", None) or []
+    upload = read_upload(files[0]) if files else None
+    prompt = text or ("Please look at the attached file." if upload else None)
+elif "queued" in st.session_state:
+    queued = st.session_state.pop("queued")
+    prompt, upload = queued["text"], queued.get("file")
+if prompt and chat["title"] == DEFAULT_TITLE:
+    chat["title"] = short(prompt)
+
+# --------------------------------------------------------------------------
+# Sidebar (drawn before the reply is typed out, so it doesn't look faded meanwhile)
+# --------------------------------------------------------------------------
+
+with st.sidebar:
+    st.markdown('<div class="side-title">✻ Nova AI</div>', unsafe_allow_html=True)
+    if st.button("✨ New chat", key="new_chat"):
+        if len(messages) > 1:  # don't pile up empty chats
+            new_chat()
+        st.rerun()
+
+    st.markdown('<div class="side-sub chats-label">Recents</div>', unsafe_allow_html=True)
+    query = st.text_input("Search chats", key="chat_search", placeholder="🔍 Search chats, then press Enter",
+                          label_visibility="collapsed").strip().lower()
+
+    def chat_row(row_id):
+        c = st.session_state.chats[row_id]
+        row = st.columns([5, 1, 1], gap="small")
+        if row[0].button(f"💬 {c['title']}", key=f"chat_{row_id}",
+                         type="primary" if row_id == st.session_state.current else "secondary"):
+            st.session_state.current = row_id
+            st.rerun()
+        if row[1].button("⭐" if c["pinned"] else "📌", key=f"pin_{row_id}"):
+            c["pinned"] = not c["pinned"]
+            st.rerun()
+        if row[2].button("🗑", key=f"del_{row_id}"):
+            del st.session_state.chats[row_id]
+            if not st.session_state.chats:
+                new_chat()
+            elif st.session_state.current == row_id:
+                st.session_state.current = next(reversed(st.session_state.chats))
+            st.rerun()
+
+    matches = [i for i in reversed(list(st.session_state.chats))  # newest first
+               if not query or query in st.session_state.chats[i]["title"].lower()
+               or any(query in m["content"].lower() for m in st.session_state.chats[i]["messages"])]
+    pinned_ids = [i for i in matches if st.session_state.chats[i]["pinned"]]
+    other_ids = [i for i in matches if not st.session_state.chats[i]["pinned"]]
+    if pinned_ids:
+        st.markdown('<div class="pinned-label">Pinned</div>', unsafe_allow_html=True)
+        for i in pinned_ids:
+            chat_row(i)
+        if other_ids:
+            st.markdown('<div class="pinned-label">All chats</div>', unsafe_allow_html=True)
+    for i in other_ids:
+        chat_row(i)
+    if query and not matches:
+        st.caption("No chats match your search.")
+
+    # -- tools for the current chat ---------------------------------------
+    st.markdown('<div class="side-sub chats-label">Tools</div>', unsafe_allow_html=True)
+    with st.popover("🎭 Personality & model"):
+        st.caption("These apply to this chat only.")
+        chat["persona"] = st.selectbox(
+            "Personality", list(PERSONAS), key=f"persona_{cid}",
+            index=list(PERSONAS).index(chat["persona"]),
+            format_func=lambda p: f"{PERSONAS[p]['icon']}  {p}")
+        chat["model"] = st.selectbox("Gemini model", list(MODELS), key=f"model_{cid}",
+                                     index=list(MODELS).index(chat["model"]))
+
+    with st.popover("✏️ Rename chat"):
+        new_name = st.text_input("Chat name", value=chat["title"], max_chars=40, key=f"rename_{cid}")
+        if st.button("Save name", key="save_name"):
+            chat["title"] = short(new_name, 40) or DEFAULT_TITLE
+            chat["auto_title"] = False
+            st.rerun()
+
+    slug = re.sub(r"[^a-z0-9]+", "-", chat["title"].lower()).strip("-") or "chat"
+    st.download_button("📥 Export chat", data=chat_markdown(chat), file_name=f"nova-{slug}.md",
+                       mime="text/markdown", key="export", disabled=len(messages) < 2)
+
+    if st.button("🧹 Clear this chat", key="clear_chat", disabled=len(messages) < 2):
+        chat.update(title=DEFAULT_TITLE, auto_title=True, messages=[dict(GREETING_MSG)],
+                    bot=ChatBot(), editing=False)
+        st.rerun()
+
+    with st.popover("🗑 Delete all chats"):
+        st.markdown("This permanently deletes **every** chat in this session.")
+        if st.button("Yes, delete everything", key="confirm_delete_all"):
+            reset_chats()
+            st.rerun()
+
+    st.caption(f"{len(messages) - 1} messages · ~{estimate_tokens(messages)} tokens in this chat")
+
+    st.markdown('<div class="side-sub chats-label">Preferences</div>', unsafe_allow_html=True)
+    with st.popover("⚙️ Settings"):
+        st.selectbox("Color theme", list(THEMES), key="theme")
+        st.selectbox("Reply style", list(STYLES), key="style")
+        st.select_slider("Typing speed", options=list(SPEEDS), key="speed")
+
+    with st.popover("ℹ️ About"):
+        st.markdown(
+            "**Nova AI**: a chatbot powered by Google's Gemini models"
+            + ("." if client else " (currently in offline mode with a simple rule-based bot).")
+            + "\n\n- Type `12 * (3 + 4)` for instant math\n"
+            "- Attach an image, PDF or text file with the **+** in the message box\n"
+            "- 📌 pins a chat to the top; 🔁 regenerates and ✏️ edits your last message\n"
+            "- Chats aren't saved on the server, so use **Export chat** to keep one\n"
+            "- I can't look up live news or prices"
+        )
+
+# --------------------------------------------------------------------------
+# Header
+# --------------------------------------------------------------------------
+
+persona = PERSONAS[chat["persona"]]
+AVATARS = {"user": USER_AVATAR, "assistant": persona["icon"]}
+
+st.markdown(theme_css(st.session_state.theme) + CSS, unsafe_allow_html=True)
+
+if client:
+    status_html = f'<span class="dot"></span>{persona["icon"]} {chat["persona"]} · {chat["model"]}'
+else:
     status_html = '<span class="dot off"></span>Offline mode · rule-based bot'
 
 st.markdown(
@@ -321,359 +635,156 @@ if client is None:
     )
 
 # --------------------------------------------------------------------------
-# Accounts (optional: needs SUPABASE_URL + SUPABASE_KEY in Secrets)
+# Conversation
 # --------------------------------------------------------------------------
-
-
-@st.cache_resource
-def _make_store(url, key):
-    return db.Store(url, key)
-
-
-def get_store():
-    if db is None:
-        return None
-    try:
-        url, key = st.secrets.get("SUPABASE_URL"), st.secrets.get("SUPABASE_KEY")
-    except Exception:
-        url = key = None
-    url = url or os.environ.get("SUPABASE_URL")
-    key = key or os.environ.get("SUPABASE_KEY")
-    return _make_store(url, key) if url and key else None
-
-
-store = get_store()
-
-# --------------------------------------------------------------------------
-# Chats: kept in memory while the page is open; saved to the account if signed in
-# --------------------------------------------------------------------------
-
-MAX_CHATS = 30       # most recent chats kept in the sidebar, so memory stays bounded
-DEFAULT_TITLE = "New chat"
-GREETING_MSG = {"role": "assistant", "content": GREETING}
-
-
-def short(text, n=26):
-    text = " ".join(text.split())
-    return text if len(text) <= n else text[: n - 1] + "…"
-
-
-def new_chat():
-    chats = st.session_state.chats
-    st.session_state.next_id += 1
-    cid = st.session_state.next_id
-    chats[cid] = {
-        "title": DEFAULT_TITLE,
-        "messages": [dict(GREETING_MSG)],
-        "bot": ChatBot(),  # each chat has its own memory for the offline bot
-        "db_id": None,     # row id in the database once saved
-    }
-    st.session_state.current = cid
-    while len(chats) > MAX_CHATS:
-        oldest = next(iter(chats))
-        if oldest == cid:
-            break
-        del chats[oldest]
-
-
-def reset_chats():
-    st.session_state.chats = {}
-    st.session_state.next_id = 0
-    new_chat()
-
-
-def persist(c):
-    """Save a chat to the signed-in user's account (does nothing for guests)."""
-    user = st.session_state.get("user")
-    if not (store and user) or len(c["messages"]) < 2:
-        return
-    try:
-        c["db_id"] = store.save_chat(user["id"], c.get("db_id"), c["title"], c["messages"])
-    except db.StoreError:
-        st.toast("Couldn't save this chat to your account.", icon="⚠️")
-
-
-def forget(c):
-    """Remove a chat's saved copy from the account."""
-    user = st.session_state.get("user")
-    if store and user and c.get("db_id"):
-        try:
-            store.delete_chat(user["id"], c["db_id"])
-        except db.StoreError:
-            st.toast("Couldn't delete the saved copy.", icon="⚠️")
-    c["db_id"] = None
-
-
-def clean_messages(raw):
-    ok = [m for m in (raw or []) if isinstance(m, dict) and m.get("role") in AVATARS
-          and isinstance(m.get("content"), str)]
-    return ok or [dict(GREETING_MSG)]
-
-
-def sign_in(user):
-    """Log in: keep anything written as a guest, then load the account's chats."""
-    for c in st.session_state.chats.values():
-        if len(c["messages"]) > 1 and not c.get("db_id"):
-            c["db_id"] = store.save_chat(user["id"], None, c["title"], c["messages"])
-    rows = store.list_chats(user["id"])[-(MAX_CHATS - 1):]
-    st.session_state.user = user
-    st.session_state.chats, st.session_state.next_id = {}, 0
-    for r in rows:
-        st.session_state.next_id += 1
-        st.session_state.chats[st.session_state.next_id] = {
-            "title": r["title"], "messages": clean_messages(r["messages"]),
-            "bot": ChatBot(), "db_id": r["id"],
-        }
-    new_chat()  # always land on a fresh, empty chat
-
-
-def sign_out():
-    st.session_state.user = None
-    st.session_state.pop("chat_search", None)
-    reset_chats()
-
-
-def auth_attempt(kind, username, password):
-    """Run a log-in or sign-up. Closes the dialog on success."""
-    now = time.time()
-    if now < st.session_state.get("locked_until", 0):
-        st.error(f"Too many attempts. Try again in {int(st.session_state.locked_until - now) + 1}s.")
-        return
-    try:
-        user = store.login(username, password) if kind == "login" else store.create_user(username, password)
-        sign_in(user)
-    except db.AuthError as exc:
-        if kind == "login":
-            st.session_state.fails = st.session_state.get("fails", 0) + 1
-            if st.session_state.fails >= 5:  # slow down guessing
-                st.session_state.fails, st.session_state.locked_until = 0, now + 60
-        st.error(str(exc))
-        return
-    except db.StoreError:
-        st.error("Couldn't reach the database. Please try again in a moment.")
-        return
-    st.session_state.fails = 0
-    st.rerun()
-
-
-@st.dialog("Welcome to Nova AI")
-def auth_dialog():
-    st.caption("Sign in to save your chats and reopen them any time.")
-    tab_in, tab_up = st.tabs(["Log in", "Create account"])
-    with tab_in:
-        with st.form("login_form", clear_on_submit=False):
-            u = st.text_input("Username")
-            p = st.text_input("Password", type="password")
-            go = st.form_submit_button("Log in")
-        if go:
-            auth_attempt("login", u, p)
-    with tab_up:
-        with st.form("signup_form", clear_on_submit=False):
-            u2 = st.text_input("Choose a username", help="3-20 letters, numbers or underscores")
-            p2 = st.text_input("Choose a password", type="password", help="At least 8 characters")
-            p3 = st.text_input("Repeat password", type="password")
-            go2 = st.form_submit_button("Create account")
-        if go2:
-            if p2 != p3:
-                st.error("Passwords don't match.")
-            else:
-                auth_attempt("signup", u2, p2)
-
-
-def chat_markdown(c):
-    lines = [f"# {c['title']}", ""]
-    for m in c["messages"]:
-        lines += [f"**{'You' if m['role'] == 'user' else 'Nova'}:** {m['content']}", ""]
-    return "\n".join(lines)
-
-
-st.session_state.setdefault("user", None)
-st.session_state.setdefault("style", "Balanced")
-st.session_state.setdefault("speed", "Normal")
-if "chats" not in st.session_state:
-    reset_chats()
-
-chat = st.session_state.chats[st.session_state.current]
-messages = chat["messages"]
-
-# Read the input first: the starter chips hide as soon as a message is sent,
-# and the chat gets its title from the first message before the sidebar is drawn.
-typed = st.chat_input("Message Nova...")
-prompt = typed or st.session_state.pop("queued", None)
-if prompt and chat["title"] == DEFAULT_TITLE:
-    chat["title"] = short(prompt)
-
-# Sidebar is drawn before the reply is typed out, so it doesn't look faded meanwhile.
-with st.sidebar:
-    st.markdown('<div class="side-title">🛰️ Nova AI</div>', unsafe_allow_html=True)
-    if st.button("✨ New chat", key="new_chat"):
-        if len(messages) > 1:  # don't pile up empty chats
-            new_chat()
-        st.rerun()
-
-    # -- account ----------------------------------------------------------
-    user = st.session_state.user
-    if user:
-        st.markdown(f'<div class="acct">👤 Signed in as <b>{user["username"]}</b></div>',
-                    unsafe_allow_html=True)
-        if st.button("🚪 Log out", key="logout"):
-            sign_out()
-            st.rerun()
-    elif store:
-        st.markdown('<div class="acct">👤 Guest · chats aren\'t saved</div>', unsafe_allow_html=True)
-        if st.button("🔐 Log in / Sign up", key="open_auth"):
-            auth_dialog()
-    else:
-        st.markdown('<div class="acct">👤 Guest · accounts not set up yet</div>', unsafe_allow_html=True)
-
-    # -- chat list --------------------------------------------------------
-    st.markdown('<div class="side-sub chats-label">Your chats</div>', unsafe_allow_html=True)
-    query = st.text_input("Search chats", key="chat_search", placeholder="🔍 Search chats, then press Enter",
-                          label_visibility="collapsed").strip().lower()
-    shown = 0
-    for cid in reversed(list(st.session_state.chats)):  # newest first
-        c = st.session_state.chats[cid]
-        if query and query not in c["title"].lower() and not any(
-                query in m["content"].lower() for m in c["messages"]):
-            continue
-        shown += 1
-        row = st.columns([5, 1], gap="small")
-        is_current = cid == st.session_state.current
-        if row[0].button(
-            f"💬 {c['title']}", key=f"chat_{cid}",
-            type="primary" if is_current else "secondary",
-        ):
-            st.session_state.current = cid
-            st.rerun()
-        if row[1].button("🗑", key=f"del_{cid}"):
-            forget(c)
-            del st.session_state.chats[cid]
-            if not st.session_state.chats:
-                new_chat()
-            elif st.session_state.current == cid:
-                st.session_state.current = next(reversed(st.session_state.chats))
-            st.rerun()
-    if query and not shown:
-        st.caption("No chats match your search.")
-
-    # -- tools for the current chat ---------------------------------------
-    st.markdown('<div class="side-sub chats-label">Tools</div>', unsafe_allow_html=True)
-    with st.popover("✏️ Rename chat"):
-        new_name = st.text_input("Chat name", value=chat["title"], max_chars=40,
-                                 key=f"rename_{st.session_state.current}")
-        if st.button("Save name", key="save_name"):
-            chat["title"] = short(new_name, 40) or DEFAULT_TITLE
-            persist(chat)
-            st.rerun()
-
-    slug = re.sub(r"[^a-z0-9]+", "-", chat["title"].lower()).strip("-") or "chat"
-    st.download_button("📥 Export chat", data=chat_markdown(chat), file_name=f"nova-{slug}.md",
-                       mime="text/markdown", key="export", disabled=len(messages) < 2)
-
-    if st.button("🧹 Clear this chat", key="clear_chat", disabled=len(messages) < 2):
-        forget(chat)
-        chat.update(title=DEFAULT_TITLE, messages=[dict(GREETING_MSG)], bot=ChatBot())
-        st.rerun()
-
-    with st.popover("🗑 Delete all chats"):
-        st.markdown("This permanently deletes **every** chat"
-                    + (" in your account." if user else " in this session."))
-        if st.button("Yes, delete everything", key="confirm_delete_all"):
-            if store and user:
-                try:
-                    store.delete_all_chats(user["id"])
-                except db.StoreError:
-                    st.toast("Couldn't delete your saved chats.", icon="⚠️")
-            reset_chats()
-            st.rerun()
-
-    st.markdown('<div class="side-sub chats-label">Preferences</div>', unsafe_allow_html=True)
-    with st.popover("⚙️ Settings"):
-        st.selectbox("Reply style", list(STYLES), key="style")
-        st.select_slider("Typing speed", options=list(SPEEDS), key="speed")
-
-    with st.popover("ℹ️ About"):
-        st.markdown(
-            f"**Nova AI**: a chatbot powered by Google's `{MODEL}` model"
-            + ("." if client else " (currently in offline mode with a simple rule-based bot).")
-            + "\n\n- Type `12 * (3 + 4)` for instant math\n"
-            "- Log in to save chats and open them again later\n"
-            "- Use **Settings** to change reply length and typing speed"
-        )
 
 USER_MARK = '<span class="user-msg"></span>'  # lets CSS style user bubbles
 
 
-def show(role, content):
-    with st.chat_message(role, avatar=AVATARS[role]):
-        if role == "user":
+def render_body(msg):
+    if msg["role"] == "user":
+        st.markdown(USER_MARK, unsafe_allow_html=True)
+    st.markdown(msg["content"])  # message text itself is never rendered as raw HTML
+    f = msg.get("file")
+    if f:
+        if f.get("data") and f["mime"].startswith("image/"):
+            st.image(f["data"], width=220)
+        st.markdown(f'<span class="attach-tag">📎 {html.escape(f["name"])}</span>', unsafe_allow_html=True)
+    if msg.get("note"):
+        st.markdown(f'<span class="fallback-note">⚡ {html.escape(msg["note"])}</span>', unsafe_allow_html=True)
+
+
+def truncate_to(i):
+    """Drop message i and everything after it."""
+    del messages[i:]
+    if len(messages) == 1 and chat["auto_title"]:
+        chat["title"] = DEFAULT_TITLE
+
+
+def toolbar(i):
+    """Copy / Regenerate under assistant messages, Edit under your last message."""
+    msg = messages[i]
+    last_user = max((j for j, m in enumerate(messages) if m["role"] == "user"), default=None)
+    if msg["role"] == "assistant" and i > 0:
+        bar = st.columns([1.1, 1.5, 3], gap="small")
+        with bar[0].popover("📋 Copy"):
+            st.code(msg["content"], language=None, wrap_lines=True)
+        if i == len(messages) - 1 and bar[1].button("🔁 Regenerate", key=f"regen_{cid}_{i}"):
+            user_msg = messages[i - 1]
+            truncate_to(i - 1)
+            st.session_state.queued = {"text": user_msg["content"], "file": user_msg.get("file")}
+            st.rerun()
+    elif msg["role"] == "user" and i == last_user:
+        bar = st.columns([1.5, 4.5], gap="small")
+        if bar[0].button("✏️ Edit", key=f"editbtn_{cid}_{i}"):
+            chat["editing"] = True
+            st.rerun()
+
+
+def edit_box(i):
+    msg = messages[i]
+    new_text = st.text_area("Edit your message", value=msg["content"], key=f"edit_{cid}_{i}",
+                            label_visibility="collapsed")
+    cols = st.columns([1.6, 1.3, 3], gap="small")
+    if cols[0].button("✅ Send edit", key=f"save_edit_{cid}_{i}") and new_text.strip():
+        truncate_to(i)
+        chat["editing"] = False
+        st.session_state.queued = {"text": new_text.strip(), "file": msg.get("file")}
+        st.rerun()
+    if cols[1].button("✖ Cancel", key=f"cancel_edit_{cid}_{i}"):
+        chat["editing"] = False
+        st.rerun()
+
+
+for i, msg in enumerate(messages):
+    with st.chat_message(msg["role"], avatar=AVATARS[msg["role"]]):
+        last_user_i = max((j for j, m in enumerate(messages) if m["role"] == "user"), default=None)
+        if chat["editing"] and msg["role"] == "user" and i == last_user_i and not prompt:
             st.markdown(USER_MARK, unsafe_allow_html=True)
-        st.markdown(content)  # message text itself is never rendered as raw HTML
-
-
-for msg in messages:
-    show(msg["role"], msg["content"])
+            edit_box(i)
+        else:
+            render_body(msg)
+            if not prompt:  # no buttons while a reply is being typed
+                toolbar(i)
 
 # Starter prompts, shown only before the conversation begins.
 if len(messages) == 1 and not prompt:
     cols = st.columns(2)
     for i, text in enumerate(SUGGESTIONS):
         if cols[i % 2].button(text, key=f"sugg{i}"):
-            st.session_state.queued = text
+            st.session_state.queued = {"text": text, "file": None}
             st.rerun()
 
 
-def gemini_reply_stream():
-    """Yield the reply text piece by piece."""
-    history = [m for m in messages if m["content"]]
-    history = history[-HISTORY_LIMIT:]
-    # The conversation must start with a user message.
-    while history and history[0]["role"] != "user":
+def is_busy(exc):
+    s = str(exc)
+    return any(code in s for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
+
+
+def finish_reason(chunk):
+    try:
+        return chunk.candidates[0].finish_reason
+    except Exception:
+        return None
+
+
+def gemini_reply_stream(info):
+    """Yield the reply text piece by piece. Retries with a short wait when a model
+    is rate-limited, then falls back to the other models. info["used"] gets the
+    model that answered."""
+    history = [m for m in messages if m["content"]][-HISTORY_LIMIT:]
+    while history and history[0]["role"] != "user":  # must start with a user message
         history = history[1:]
     contents = [
-        types.Content(
-            role="user" if m["role"] == "user" else "model",
-            parts=[types.Part(text=m["content"])],
-        )
+        types.Content(role="user" if m["role"] == "user" else "model",
+                      parts=[types.Part(text=m["content"])])
         for m in history
     ]
+    f = messages[-1].get("file")  # the file goes with your newest message
+    if f and f.get("data") and contents and contents[-1].role == "user":
+        contents[-1].parts.append(types.Part.from_bytes(data=f["data"], mime_type=f["mime"]))
 
-    def open_stream(fast):
+    system = PERSONAS[chat["persona"]]["prompt"] + " " + STYLES[st.session_state.style] + NO_CURRENT_EVENTS_NOTE
+    chosen = MODELS[chat["model"]]
+    order = [chosen] + [m for m in MODEL_ORDER if m != chosen]
+
+    def open_stream(model, fast):
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_BASE + STYLES[st.session_state.style],
+            system_instruction=system,
             max_output_tokens=MAX_TOKENS,
             # Minimal "thinking" gives much quicker first words for a chat app.
-            thinking_config=(
-                types.ThinkingConfig(thinking_level="MINIMAL") if fast else None
-            ),
+            thinking_config=types.ThinkingConfig(thinking_level="MINIMAL") if fast else None,
         )
-        return client.models.generate_content_stream(
-            model=MODEL, contents=contents, config=config
-        )
+        return client.models.generate_content_stream(model=model, contents=contents, config=config)
 
-    try:
-        stream = open_stream(fast=True)
-        first = next(iter(stream), None)  # surfaces unsupported-setting errors early
-        chunks = [first] if first is not None else []
-        chunks_iter = iter(stream)
-    except Exception:
-        # This model may not accept the thinking setting; retry with defaults.
-        stream = open_stream(fast=False)
-        chunks, chunks_iter = [], iter(stream)
-
-    finish = None
-    for chunk in chunks:
-        if chunk.text:
-            yield chunk.text
-        finish = _finish_reason(chunk) or finish
-    for chunk in chunks_iter:
-        if chunk.text:
-            yield chunk.text
-        finish = _finish_reason(chunk) or finish
-
-    # If the model hit the length cap, say so instead of silently stopping.
-    if finish and "MAX_TOKENS" in str(finish):
-        yield "\n\n*(Reply was cut off at the length limit. Ask me to continue.)*"
+    last_error = None
+    for model in order:
+        fast, attempt = True, 0
+        while attempt < RETRIES:
+            try:
+                stream = iter(open_stream(model, fast))
+                first = next(stream, None)  # surfaces errors before any text is shown
+            except Exception as exc:
+                if is_busy(exc):
+                    last_error = exc
+                    attempt += 1
+                    if attempt < RETRIES:
+                        time.sleep(2 ** (attempt - 1))  # 1s, 2s
+                    continue
+                if fast:  # this model may not accept the thinking setting
+                    fast = False
+                    continue
+                raise
+            info["used"] = model
+            finish = None
+            for chunk in itertools.chain([] if first is None else [first], stream):
+                if chunk.text:
+                    yield chunk.text
+                finish = finish_reason(chunk) or finish
+            if finish and "MAX_TOKENS" in str(finish):  # say so instead of silently stopping
+                yield "\n\n*(Reply was cut off at the length limit. Ask me to continue.)*"
+            return
+    raise last_error or RuntimeError("No model is available right now.")
 
 
 def smooth(pieces):
@@ -708,26 +819,29 @@ def type_out(pieces, thinking=True):
     return full
 
 
-def _finish_reason(chunk):
-    try:
-        return chunk.candidates[0].finish_reason
-    except Exception:
-        return None
-
-
 if prompt:
-    messages.append({"role": "user", "content": prompt})
-    show("user", prompt)
+    chat["editing"] = False
+    user_msg = {"role": "user", "content": prompt}
+    if upload:
+        for m in messages:  # keep file bytes only for the newest attachment
+            if m.get("file"):
+                m["file"] = {"name": m["file"]["name"], "mime": m["file"]["mime"]}
+        user_msg["file"] = upload
+    messages.append(user_msg)
+    with st.chat_message("user", avatar=AVATARS["user"]):
+        render_body(user_msg)
 
+    note = None
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         math_answer = try_math(prompt)  # instant and exact, no API call
+        info = {}
         try:
             if math_answer is not None:
                 answer = type_out([math_answer], thinking=False)
             elif client is None:
                 answer = type_out([chat["bot"].reply(prompt)], thinking=False)
             else:
-                answer = type_out(gemini_reply_stream())
+                answer = type_out(gemini_reply_stream(info))
             if not answer:
                 answer = "Sorry, I got an empty reply. Please try rephrasing."
                 st.markdown(answer)
@@ -737,6 +851,14 @@ if prompt:
                 f"({type(exc).__name__}: {str(exc)[:200]})"
             )
             st.error(answer)
+        used = info.get("used")
+        if used and used != MODELS[chat["model"]]:
+            note = (f"{chat['model']} was busy or rate-limited, so "
+                    f"{MODEL_LABEL.get(used, used)} answered instead.")
+            st.markdown(f'<span class="fallback-note">⚡ {html.escape(note)}</span>', unsafe_allow_html=True)
 
-    messages.append({"role": "assistant", "content": answer})
-    persist(chat)  # saved to the account when signed in
+    reply = {"role": "assistant", "content": answer}
+    if note:
+        reply["note"] = note
+    messages.append(reply)
+    st.rerun()  # redraw so Copy / Regenerate / Edit appear
