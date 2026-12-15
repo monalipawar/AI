@@ -14,7 +14,9 @@ import json
 import os
 import random
 import re
+import secrets
 import tempfile
+import threading
 import time
 
 import streamlit as st
@@ -70,15 +72,36 @@ STYLES = {  # Settings -> Reply style
 SPEEDS = {  # Settings -> Typing speed: (characters per update, seconds between updates)
     "Instant": (10**9, 0.0), "Fast": (8, 0.008), "Normal": (4, 0.015), "Slow": (2, 0.03),
 }
-THEMES = {  # name: (primary, secondary, accent)
-    "Nova Neon": ("#8b5cff", "#ff4fd8", "#38e8ff"),
-    "Nebula Purple": ("#a78bfa", "#f472b6", "#818cf8"),
-    "Aurora Green": ("#34d399", "#a3e635", "#22d3ee"),
-    "Solar Flare": ("#fb923c", "#f87171", "#fbbf24"),
-    "Deep Space": ("#60a5fa", "#818cf8", "#38bdf8"),
-    "Rose Comet": ("#fb7185", "#f472b6", "#e879f9"),
+THEMES = {  # name: (primary, secondary, accent, look)
+    "Claude Light": ("#c6613f", "#d97757", "#d97757", "light"),
+    "Claude Dark": ("#d97757", "#e58e6e", "#d97757", "dark"),
+    "Nova Neon": ("#8b5cff", "#ff4fd8", "#38e8ff", "neon"),
+    "Nebula Purple": ("#a78bfa", "#f472b6", "#818cf8", "neon"),
+    "Aurora Green": ("#34d399", "#a3e635", "#22d3ee", "neon"),
+    "Solar Flare": ("#fb923c", "#f87171", "#fbbf24", "neon"),
+    "Deep Space": ("#60a5fa", "#818cf8", "#38bdf8", "neon"),
+    "Rose Comet": ("#fb7185", "#f472b6", "#e879f9", "neon"),
 }
-GREETING = "Systems online. Ask me anything."
+DEFAULT_THEME = "Claude Light"
+_SIDEBAR_DARK = dict(side="#1f1e1d", sborder="rgba(222,220,209,.10)", s_text="#e8e6dc", s_strong="#faf9f5",
+                     s_muted="#a8a59b", s_dim="#8d8a80", s_hover="rgba(255,255,255,.07)", s_active="rgba(255,255,255,.10)")
+PALETTES = {  # page colours for each look
+    "neon": dict(bg="#060914", panel="rgba(255,255,255,0.045)", border="rgba(140,160,255,0.18)", text="#e8ecff",
+                 muted="#8f9bc7", surface="rgba(255,255,255,.06)", strong="rgba(255,255,255,.12)",
+                 pop="#0e1430", inbox="rgba(12,17,40,.92)", shadow="rgba(0,0,0,.28)", warn="#ffd9a0",
+                 warnbg="rgba(255,179,71,.07)", warnborder="rgba(255,179,71,.3)", err="#ffb4c2", **_SIDEBAR_DARK),
+    "light": dict(bg="#faf9f5", panel="#ffffff", border="rgba(31,30,29,0.15)", text="#2b2a25",
+                  muted="#73726c", surface="#f0eee6", strong="#e8e5d9",
+                  pop="#ffffff", inbox="#ffffff", shadow="rgba(31,30,29,.10)", warn="#6b3d12",
+                  warnbg="rgba(217,119,87,.10)", warnborder="rgba(217,119,87,.35)", err="#9b1c31",
+                  side="#f5f4ed", sborder="rgba(31,30,29,.10)", s_text="#3d3929", s_strong="#141413",
+                  s_muted="#73726c", s_dim="#8a887f", s_hover="rgba(31,30,29,.06)", s_active="rgba(31,30,29,.09)"),
+    "dark": dict(bg="#262624", panel="#30302e", border="rgba(222,220,209,0.15)", text="#faf9f5",
+                 muted="#a8a59b", surface="#30302e", strong="#3b3a37",
+                 pop="#30302e", inbox="#30302e", shadow="rgba(0,0,0,.35)", warn="#ffd9a0",
+                 warnbg="rgba(217,119,87,.12)", warnborder="rgba(217,119,87,.4)", err="#ffb4c2", **_SIDEBAR_DARK),
+}
+GREETING = "Hi! How can I help you today?"
 USER_AVATAR = "🧑‍🚀"
 SUGGESTION_POOL = [  # each new chat shows 4 random ones
     "Explain black holes like I'm 10",
@@ -106,7 +129,7 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 
 # Logo: drawn as SVG for the page, and a small PNG for the browser tab.
 LOGO_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cff"/><stop offset="1" stop-color="#38e8ff"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><path d="M32 10 L36.5 27.5 L54 32 L36.5 36.5 L32 54 L27.5 36.5 L10 32 L27.5 27.5 Z" fill="#fff"/><circle cx="48" cy="16" r="3.2" fill="#fff" opacity=".85"/></svg>'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--violet,#8b5cff)"/><stop offset="1" style="stop-color:var(--cyan,#38e8ff)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><path d="M32 10 L36.5 27.5 L54 32 L36.5 36.5 L32 54 L27.5 36.5 L10 32 L27.5 27.5 Z" fill="#fff"/><circle cx="48" cy="16" r="3.2" fill="#fff" opacity=".85"/></svg>'
 )
 LOGO_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAQAElEQVR4AcyZC9CtVVnHn3dzLlzkKgqiEBLnYmMF"
@@ -203,11 +226,11 @@ st.set_page_config(page_title="Nova AI", page_icon=tab_icon(), layout="centered"
 
 st.session_state.setdefault("style", "Balanced")
 st.session_state.setdefault("speed", "Normal")
-st.session_state.setdefault("theme", "Nova Neon")
+st.session_state.setdefault("theme", DEFAULT_THEME)
 st.session_state.setdefault("about_me", "")
 st.session_state.setdefault("use_search", False)
 if st.session_state.theme not in THEMES:
-    st.session_state.theme = "Nova Neon"
+    st.session_state.theme = DEFAULT_THEME
 
 # --------------------------------------------------------------------------
 # Styling
@@ -215,14 +238,9 @@ if st.session_state.theme not in THEMES:
 
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Source+Serif+4:wght@400;500&display=swap');
 
 :root {
-  --bg: #060914;
-  --panel: rgba(255, 255, 255, 0.045);
-  --panel-border: rgba(140, 160, 255, 0.18);
-  --text: #e8ecff;
-  --muted: #8f9bc7;
 }
 
 html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inter', system-ui, sans-serif; }
@@ -235,7 +253,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 .stApp a { color: var(--cyan); }
 /* Avatar tile: first child of each message */
 [data-testid="stChatMessage"] > div:first-child {
-  background: rgba(255,255,255,.07) !important; border: 1px solid var(--panel-border); border-radius: 14px !important;
+  background: var(--surface) !important; border: 1px solid var(--panel-border); border-radius: 14px !important;
 }
 /* Keep Streamlit's icon font so icons don't turn into words */
 [data-testid="stIconMaterial"], .material-symbols-rounded { font-family: "Material Symbols Rounded" !important; }
@@ -280,7 +298,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
   background: var(--panel); border: 1px solid var(--panel-border);
   border-radius: 18px; padding: 1rem 1.15rem; margin-bottom: .9rem;
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 8px 32px var(--shadow);
   animation: fadeUp .45s cubic-bezier(.2,.8,.2,1) both;
   transition: border-color .25s ease, transform .25s ease;
 }
@@ -306,7 +324,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
   backdrop-filter: blur(10px); transition: all .25s ease;
 }
 .stButton > button:hover {
-  border-color: var(--cyan); color: #fff; transform: translateY(-2px);
+  border-color: var(--cyan); color: var(--text); transform: translateY(-2px);
   box-shadow: 0 0 0 1px rgba(var(--cyan-rgb),.35), 0 8px 28px rgba(var(--cyan-rgb),.18);
 }
 .stButton > button:active { transform: translateY(0); }
@@ -314,22 +332,22 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 /* Chat input: glowing pill */
 [data-testid="stBottom"], [data-testid="stBottom"] > div { background: transparent !important; }
 [data-testid="stChatInput"] {
-  background: rgba(12, 17, 40, 0.85); border: 1px solid var(--panel-border);
+  background: var(--inbox); border: 1px solid var(--panel-border);
   border-radius: 20px; backdrop-filter: blur(16px);
-  box-shadow: 0 10px 40px rgba(0,0,0,.45); transition: box-shadow .3s ease, border-color .3s ease;
+  box-shadow: 0 10px 40px var(--shadow); transition: box-shadow .3s ease, border-color .3s ease;
 }
 [data-testid="stChatInput"]:focus-within {
   border-color: var(--violet);
   box-shadow: 0 0 0 1px var(--violet), 0 0 36px rgba(var(--violet-rgb), 0.45);
 }
-[data-testid="stChatInput"], [data-testid="stChatInput"] > div { background: rgba(12, 17, 40, 0.92) !important; }
+[data-testid="stChatInput"], [data-testid="stChatInput"] > div { background: var(--inbox) !important; }
 [data-testid="stChatInput"] textarea { color: var(--text) !important; background: transparent !important; caret-color: var(--cyan); }
 [data-testid="stChatInput"] textarea::placeholder { color: var(--muted) !important; opacity: 1; }
 [data-testid="stChatInput"] button { background: linear-gradient(135deg, var(--violet), var(--cyan)); border: 0; }
 
 /* Sidebar */
 [data-testid="stSidebar"] {
-  background: rgba(8, 12, 30, 0.75); border-right: 1px solid var(--panel-border);
+  background: var(--side); border-right: 1px solid var(--sborder);
   backdrop-filter: blur(18px);
 }
 .side-title { font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 1.15rem; margin-bottom: .2rem; color: var(--text); }
@@ -355,10 +373,10 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 
 /* Popovers, the log-in dialog and form fields stay dark in any theme */
 [data-testid="stPopoverBody"], [data-testid="stDialog"] > div {
-  background: rgba(10, 14, 34, 0.97) !important; border: 1px solid var(--panel-border) !important;
+  background: var(--pop) !important; border: 1px solid var(--panel-border) !important;
   border-radius: 18px !important; backdrop-filter: blur(18px);
 }
-[data-testid="stDialog"] > div { box-shadow: 0 24px 80px rgba(0, 0, 0, .6); }
+[data-testid="stDialog"] > div { box-shadow: 0 24px 80px var(--shadow); }
 [data-testid="stDialog"] [role="dialog"] { background: transparent !important; }
 :is([data-testid="stPopoverBody"], [data-testid="stDialog"]) :is(h1, h2, h3, p, label, li, span) { color: var(--text) !important; }
 [data-testid="stDialog"] button[aria-label="Close"], [data-testid="stDialog"] button[aria-label="Close"] svg { color: var(--muted) !important; }
@@ -367,7 +385,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 /* Text boxes, dropdowns and their menus */
 [data-testid="stTextInputRootElement"], [data-testid="stSelectbox"] [role="group"],
 [data-baseweb="input"], [data-baseweb="base-input"], [data-baseweb="select"] > div {
-  background: rgba(255, 255, 255, .06) !important; border: 1px solid var(--panel-border) !important;
+  background: var(--surface) !important; border: 1px solid var(--panel-border) !important;
   border-radius: 12px !important;
 }
 [data-testid="stTextInputRootElement"]:focus-within { border-color: var(--violet) !important; box-shadow: 0 0 0 1px var(--violet); }
@@ -378,7 +396,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 [data-testid="stSelectbox"] [role="group"] * { color: var(--text) !important; }
 [data-testid="stTextInputRootElement"] button { color: var(--muted) !important; background: transparent !important; border: 0 !important; box-shadow: none !important; }
 [data-testid="stSelectboxVirtualDropdown"], [data-baseweb="popover"] [data-baseweb="menu"], [data-baseweb="popover"] ul {
-  background: #0e1430 !important; border-radius: 12px;
+  background: var(--pop) !important; border-radius: 12px;
 }
 [role="option"], [data-baseweb="popover"] li { color: var(--text) !important; background: transparent !important; }
 [role="option"]:hover, [role="option"][aria-selected="true"] { background: rgba(var(--violet-rgb), .28) !important; }
@@ -397,7 +415,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 
 /* Errors read as errors, not warnings */
 [data-testid="stAlert"]:has([data-testid="stAlertContentError"]), [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) {
-  background: rgba(255, 90, 120, .09) !important; border: 1px solid rgba(255, 90, 120, .35) !important; color: #ffb4c2 !important;
+  background: rgba(255, 90, 120, .09) !important; border: 1px solid rgba(255, 90, 120, .35) !important; color: var(--err) !important;
 }
 
 /* Chat list in the sidebar */
@@ -408,7 +426,7 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 [class*="st-key-del_"] button:hover { opacity: 1; border-color: #ff6b8b; box-shadow: 0 0 0 1px rgba(255,107,139,.35), 0 8px 28px rgba(255,107,139,.18); }
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
   background: linear-gradient(135deg, rgba(var(--violet-rgb),.38), rgba(var(--cyan-rgb),.14)) !important;
-  border-color: var(--violet) !important; color: #fff !important;
+  border-color: var(--violet) !important; color: var(--text) !important;
 }
 
 
@@ -429,17 +447,17 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 [data-testid="stChatMessage"] [data-testid="stPopover"] button { opacity: .85; }
 
 /* Code blocks and the edit box stay dark in any theme */
-[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code { background: rgba(255,255,255,.06) !important; color: var(--text) !important; }
+[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code { background: var(--surface) !important; color: var(--text) !important; }
 [data-testid="stTextArea"] textarea, [data-testid="stTextAreaRootElement"] {
-  background: rgba(255,255,255,.06) !important; color: var(--text) !important; -webkit-text-fill-color: var(--text) !important;
+  background: var(--surface) !important; color: var(--text) !important; -webkit-text-fill-color: var(--text) !important;
   border-radius: 12px !important;
 }
 [data-testid="stTextAreaRootElement"] { border: 1px solid var(--panel-border) !important; }
 
 /* Alerts */
 [data-testid="stAlert"], [data-testid="stAlertContainer"] {
-  border-radius: 14px; border: 1px solid rgba(255, 179, 71, 0.3);
-  background: rgba(255, 179, 71, 0.07) !important; color: #ffd9a0 !important;
+  border-radius: 14px; border: 1px solid var(--warnborder);
+  background: var(--warnbg) !important; color: var(--warn) !important;
   backdrop-filter: blur(10px);
 }
 
@@ -460,21 +478,21 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
 /* Sidebar only: flat, warm and quiet, like Claude's */
-[data-testid="stSidebar"] { background: #1f1e1d !important; border-right: 1px solid rgba(222, 220, 209, .10); backdrop-filter: none; }
-[data-testid="stSidebar"] .side-title { font-family: 'Source Serif 4', Georgia, serif; font-weight: 500; font-size: 1.3rem; color: #faf9f5; margin-bottom: .6rem; }
-[data-testid="stSidebar"] .chats-label { text-transform: none; letter-spacing: 0; font-size: .78rem; color: #a8a59b; margin: 1.1rem 0 .3rem .2rem; }
-[data-testid="stSidebar"] .pinned-label { color: #a8a59b; }
+[data-testid="stSidebar"] { background: var(--side) !important; border-right: 1px solid var(--sborder); backdrop-filter: none; }
+[data-testid="stSidebar"] .side-title { font-family: 'Source Serif 4', Georgia, serif; font-weight: 500; font-size: 1.3rem; color: var(--s-strong); margin-bottom: .6rem; }
+[data-testid="stSidebar"] .chats-label { text-transform: none; letter-spacing: 0; font-size: .78rem; color: var(--s-muted); margin: 1.1rem 0 .3rem .2rem; }
+[data-testid="stSidebar"] .pinned-label { color: var(--s-muted); }
 [data-testid="stSidebar"] .stButton > button, [data-testid="stSidebar"] .stDownloadButton > button,
 [data-testid="stSidebar"] [data-testid="stPopover"] button {
   width: 100% !important; background: transparent !important; border: 0 !important; box-shadow: none !important; backdrop-filter: none;
-  color: #e8e6dc !important; border-radius: 8px; padding: .5rem .7rem; font-weight: 400;
+  color: var(--s-text) !important; border-radius: 8px; padding: .5rem .7rem; font-weight: 400;
   justify-content: flex-start; text-align: left; transform: none !important;
 }
 [data-testid="stSidebar"] .stButton > button:hover, [data-testid="stSidebar"] .stDownloadButton > button:hover,
 [data-testid="stSidebar"] [data-testid="stPopover"] button:hover {
-  background: rgba(255, 255, 255, .07) !important; color: #faf9f5 !important; box-shadow: none !important; transform: none !important;
+  background: var(--s-hover) !important; color: var(--s-strong) !important; box-shadow: none !important; transform: none !important;
 }
-[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: rgba(255, 255, 255, .10) !important; color: #faf9f5 !important; border: 0 !important; }
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: var(--s-active) !important; color: var(--s-strong) !important; border: 0 !important; }
 [data-testid="stSidebar"] button > div, [data-testid="stSidebar"] button [data-testid="stMarkdownContainer"] { justify-content: flex-start !important; text-align: left !important; width: 100%; }
 [data-testid="stSidebar"] [class*="st-key-pin_"] button > div, [data-testid="stSidebar"] [class*="st-key-del_"] button > div { justify-content: center !important; text-align: center !important; }
 [data-testid="stSidebar"] [data-testid="stPopover"] button { border: 0 !important; }
@@ -485,9 +503,9 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 [data-testid="stSidebar"] [class*="st-key-pin_"] button, [data-testid="stSidebar"] [class*="st-key-del_"] button { opacity: .35; padding: .5rem 0; justify-content: center; }
 [data-testid="stSidebar"] [class*="st-key-pin_"] button:hover, [data-testid="stSidebar"] [class*="st-key-del_"] button:hover { opacity: 1; }
 [data-testid="stSidebar"] [class*="st-key-del_"] button:hover { background: rgba(255, 107, 139, .14) !important; }
-[data-testid="stSidebar"] [data-testid="stTextInputRootElement"] { background: rgba(255, 255, 255, .06) !important; border: 1px solid transparent !important; border-radius: 10px !important; }
+[data-testid="stSidebar"] [data-testid="stTextInputRootElement"] { background: var(--s-hover) !important; border: 1px solid transparent !important; border-radius: 10px !important; }
 [data-testid="stSidebar"] [data-testid="stTextInputRootElement"]:focus-within { border-color: rgba(217, 119, 87, .6) !important; box-shadow: none; }
-[data-testid="stSidebar"] [data-testid="stCaptionContainer"] * { color: #8d8a80 !important; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] * { color: var(--s-dim) !important; }
 
 /* Phone layout: bigger tap targets, buttons stay on one row */
 @media (max-width: 640px) {
@@ -509,14 +527,63 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
 """
 
 
+CLAUDE_CSS = """
+<style>
+/* Claude-style look: flat, warm, serif headings, no glow */
+.stApp { background: var(--bg) !important; }
+.hero { margin-bottom: 1.4rem; }
+.hero-logo { display: none; }
+.hero h1 {
+  font-family: 'Source Serif 4', Georgia, 'Times New Roman', serif; font-weight: 400;
+  font-size: clamp(2rem, 5vw, 2.7rem); letter-spacing: -0.01em;
+  background: none; -webkit-text-fill-color: var(--text); color: var(--text); animation: none;
+}
+.hero h1::before { content: "✻ "; color: var(--violet); -webkit-text-fill-color: var(--violet); font-size: .8em; }
+.hero p { display: none; }
+.pill { background: transparent; border: 0; backdrop-filter: none; padding: 0; margin-top: .6rem; }
+
+/* Replies are plain text on the page; your messages sit in a soft bubble */
+[data-testid="stChatMessage"] { background: transparent; border: 0; box-shadow: none; backdrop-filter: none; padding: .5rem .25rem; animation: none; }
+[data-testid="stChatMessage"]:hover { border-color: transparent; }
+[data-testid="stChatMessage"]:has(.user-msg) { background: var(--surface); border: 0; border-radius: 18px; padding: .7rem 1rem; }
+[data-testid="stChatMessage"] > div:first-child { background: transparent !important; border: 0 !important; }
+[data-testid="stChatMessage"]:has(.user-msg) > div:first-child { display: none; }
+[data-testid="stChatMessage"] code { color: var(--violet); background: var(--surface); }
+.stApp a { color: var(--violet); }
+
+/* Calm hover states instead of glow */
+.stButton > button:hover, .stDownloadButton > button:hover, [data-testid="stPopover"] button:hover {
+  transform: none; box-shadow: none; border-color: var(--violet); background: var(--strong) !important;
+}
+[class*="st-key-del_"] button:hover { box-shadow: none; }
+
+/* Rounded message box with a soft shadow and an orange send button */
+[data-testid="stChatInput"] { border-radius: 24px; box-shadow: 0 2px 18px var(--shadow); backdrop-filter: none; }
+[data-testid="stChatInput"]:focus-within { border-color: rgba(var(--violet-rgb), .6); box-shadow: 0 2px 18px var(--shadow), 0 0 0 1px rgba(var(--violet-rgb), .35); }
+[data-testid="stChatInput"] button { background: var(--violet); }
+[data-baseweb="tab-highlight"], .react-aria-SelectionIndicator { background: var(--violet) !important; }
+[data-testid="stFormSubmitButton"] button, [data-testid="stBaseButton-secondaryFormSubmit"] { background: var(--violet) !important; }
+::-webkit-scrollbar-thumb { background: var(--strong); }
+</style>
+"""
+
+
 def theme_css(name):
-    primary, secondary, accent = THEMES[name]
+    primary, secondary, accent, look = THEMES[name]
 
     def rgb(h):
         return ", ".join(str(int(h[i:i + 2], 16)) for i in (1, 3, 5))
 
-    return (f"<style>:root{{--violet:{primary};--pink:{secondary};--cyan:{accent};"
-            f"--violet-rgb:{rgb(primary)};--pink-rgb:{rgb(secondary)};--cyan-rgb:{rgb(accent)};}}</style>")
+    pal = PALETTES[look]
+    colors = (f"--violet:{primary};--pink:{secondary};--cyan:{accent};"
+              f"--violet-rgb:{rgb(primary)};--pink-rgb:{rgb(secondary)};--cyan-rgb:{rgb(accent)};"
+              + "".join(f"--{k.replace('_', '-')}:{v};" for k, v in pal.items()))
+    return f"<style>:root{{{colors}}}</style>"
+
+
+def full_css(name):
+    # the Claude overrides come last so they win
+    return theme_css(name) + CSS + (CLAUDE_CSS if THEMES[name][3] != "neon" else "")
 
 
 # --------------------------------------------------------------------------
@@ -560,6 +627,13 @@ def short(text, n=26):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def cancel_pending(c):
+    """Stop any reply still being written in chat c (used when it is deleted or cleared)."""
+    for m in c["messages"]:
+        if m.get("pending"):
+            m["cancel"] = True
+
+
 def new_chat():
     chats = st.session_state.chats
     cur = chats.get(st.session_state.get("current"))  # new chats inherit the current persona + model
@@ -575,16 +649,21 @@ def new_chat():
         "model": cur["model"] if cur else DEFAULT_MODEL,
         "editing": False,
         "tips": random.sample(SUGGESTION_POOL, 4),
+        "uid": secrets.token_hex(6),   # stable id used when chats are saved
+        "created": time.time(),
     }
     st.session_state.current = cid
     while len(chats) > MAX_CHATS:  # drop the oldest chat that isn't pinned
         victims = [k for k, v in chats.items() if k != cid and not v["pinned"]]
         if not victims:
             break
+        cancel_pending(chats[victims[0]])
         del chats[victims[0]]
 
 
 def reset_chats():
+    for c in st.session_state.get("chats", {}).values():
+        cancel_pending(c)
     st.session_state.chats = {}
     st.session_state.next_id = 0
     new_chat()
@@ -653,6 +732,11 @@ def restore_backup(raw):
         data = None
     if not isinstance(data, dict) or data.get("app") != "nova-ai" or not isinstance(data.get("chats"), list):
         raise ValueError("That doesn't look like a Nova AI backup file.")
+    return import_data(data)
+
+
+def import_data(data):
+    """Add the chats in `data` (already checked to be a dict with a chats list)."""
     if isinstance(data.get("custom_personas"), dict):
         for name, p in list(data["custom_personas"].items())[:MAX_CUSTOM_PERSONAS]:
             if isinstance(name, str) and isinstance(p, dict):
@@ -685,6 +769,12 @@ def restore_backup(raw):
             persona=persona_name if persona_name in personas() else DEFAULT_PERSONA,
             model=model_name if model_name in MODELS else DEFAULT_MODEL,
         )
+        uid = c.get("uid")
+        taken = {x["uid"] for x in st.session_state.chats.values() if x is not ch}
+        if isinstance(uid, str) and re.fullmatch(r"[0-9a-f]{12}", uid) and uid not in taken:
+            ch["uid"] = uid
+        if isinstance(c.get("created"), (int, float)):
+            ch["created"] = float(c["created"])
         added += 1
     return added
 
@@ -697,10 +787,11 @@ messages = chat["messages"]
 cid = st.session_state.current
 if chat["persona"] not in personas():  # e.g. a personality you removed
     chat["persona"] = DEFAULT_PERSONA
+chat_busy = any(m.get("pending") for m in messages)  # a reply is being written in THIS chat
 
 # Read the input first: the starter chips hide as soon as a message is sent,
 # and the chat gets its title from the first message before the sidebar is drawn.
-typed = st.chat_input("Message Nova...", accept_file=bool(client), file_type=FILE_TYPES)
+typed = st.chat_input("Message Nova...", accept_file=bool(client), file_type=FILE_TYPES, disabled=chat_busy)
 prompt, upload = None, None
 if typed:
     text = (getattr(typed, "text", typed) or "").strip()
@@ -710,6 +801,9 @@ if typed:
 elif "queued" in st.session_state:
     queued = st.session_state.pop("queued")
     prompt, upload = queued["text"], queued.get("file")
+if prompt and chat_busy:  # one reply at a time per chat (other chats are free)
+    st.toast("Hold on, this chat is still answering. Press Stop or wait.", icon="⏳")
+    prompt, upload = None, None
 if prompt and chat["title"] == DEFAULT_TITLE:
     chat["title"] = short(prompt)
 
@@ -731,7 +825,8 @@ with st.sidebar:
     def chat_row(row_id):
         c = st.session_state.chats[row_id]
         row = st.columns([5, 1, 1], gap="small")
-        if row[0].button(f"💬 {c['title']}", key=f"chat_{row_id}",
+        icon = "⏳" if any(m.get("pending") for m in c["messages"]) else "💬"
+        if row[0].button(f"{icon} {c['title']}", key=f"chat_{row_id}",
                          type="primary" if row_id == st.session_state.current else "secondary"):
             st.session_state.current = row_id
             st.rerun()
@@ -739,6 +834,7 @@ with st.sidebar:
             c["pinned"] = not c["pinned"]
             st.rerun()
         if row[2].button("🗑", key=f"del_{row_id}"):
+            cancel_pending(c)
             del st.session_state.chats[row_id]
             if not st.session_state.chats:
                 new_chat()
@@ -846,6 +942,7 @@ with st.sidebar:
                 st.error(str(exc))
 
     if st.button("🧹 Clear this chat", key="clear_chat", disabled=len(messages) < 2):
+        cancel_pending(chat)
         chat.update(title=DEFAULT_TITLE, auto_title=True, messages=[dict(GREETING_MSG)],
                     bot=ChatBot(), editing=False)
         st.rerun()
@@ -887,17 +984,18 @@ with st.sidebar:
 persona = personas()[chat["persona"]]
 AVATARS = {"user": USER_AVATAR, "assistant": persona["icon"]}
 
-st.markdown(theme_css(st.session_state.theme) + CSS, unsafe_allow_html=True)
+st.markdown(full_css(st.session_state.theme), unsafe_allow_html=True)
 
 if client:
     status_html = f'<span class="dot"></span>{persona["icon"]} {chat["persona"]} · {chat["model"]}'
+
 else:
     status_html = '<span class="dot off"></span>Offline mode · rule-based bot'
 
 st.markdown(
     f"""
     <div class="hero">
-      <div style="margin-bottom:.6rem">{logo_html(64)}</div>
+      <div class="hero-logo" style="margin-bottom:.6rem">{logo_html(64)}</div>
       <h1>Nova AI</h1>
       <p>Your assistant from the future. Ask anything.</p>
       <span class="pill">{status_html}</span>
@@ -967,7 +1065,7 @@ def toolbar(i):
     last_user = max((j for j, m in enumerate(messages) if m["role"] == "user"), default=None)
     if msg["role"] == "assistant" and i > 0:
         is_last = i == len(messages) - 1
-        bar = st.columns([1.2] + ([1.2, 1.7] if is_last else []) + [.7, .7], gap="small")
+        bar = st.columns([1.4] + ([1.5, 1.9] if is_last else []) + [.8, .8, 1.2 if is_last else 4], gap="small")
         with bar[0].popover("📋 Copy"):
             st.code(msg["content"], language=None, wrap_lines=True)
         if is_last:
@@ -978,7 +1076,7 @@ def toolbar(i):
                 truncate_to(i - 1)
                 st.session_state.queued = {"text": user_msg["content"], "file": user_msg.get("file")}
                 st.rerun()
-        for kind, label, col in (("up", "👍", bar[-2]), ("down", "👎", bar[-1])):
+        for kind, label, col in (("up", "👍", bar[-3]), ("down", "👎", bar[-2])):
             if col.button(label + (" ✓" if msg.get("rating") == kind else ""), key=f"rate_{kind}_{cid}_{i}"):
                 msg["rating"] = None if msg.get("rating") == kind else kind
                 st.rerun()
@@ -1004,15 +1102,33 @@ def edit_box(i):
         st.rerun()
 
 
+@st.fragment(run_every=0.1)
+def live_message(msg, key):
+    """Shows a reply while it is being written (by a background thread). Only this
+    little part of the page refreshes, so you can use the rest of the app meanwhile."""
+    if not msg.get("pending"):
+        st.rerun()  # finished: redraw the whole page (buttons, sidebar, saving)
+        return
+    if msg["content"]:
+        st.markdown(msg["content"] + " ▌")
+    else:
+        st.markdown('<span class="thinking">Thinking<span>.</span><span>.</span><span>.</span></span>',
+                    unsafe_allow_html=True)
+    if st.button("⏹ Stop", key=f"stop_{key}"):
+        msg["cancel"] = True
+
+
 for i, msg in enumerate(messages):
     with st.chat_message(msg["role"], avatar=AVATARS[msg["role"]]):
         last_user_i = max((j for j, m in enumerate(messages) if m["role"] == "user"), default=None)
-        if chat["editing"] and msg["role"] == "user" and i == last_user_i and not prompt:
+        if msg.get("pending"):
+            live_message(msg, f"{cid}_{i}")
+        elif chat["editing"] and msg["role"] == "user" and i == last_user_i and not prompt:
             st.markdown(USER_MARK, unsafe_allow_html=True)
             edit_box(i)
         else:
             render_body(msg)
-            if not prompt:  # no buttons while a reply is being typed
+            if not prompt and not chat_busy:  # no buttons while a reply is being written
                 toolbar(i)
 
 # Starter prompts, shown only before the conversation begins.
@@ -1036,22 +1152,13 @@ def finish_reason(chunk):
         return None
 
 
-def gemini_reply_stream(info):
-    """Yield the reply text piece by piece. Retries with a short wait when a model
-    is rate-limited, then falls back to the other models. info["used"] gets the
-    model that answered."""
+def build_request():
+    """Collect everything the AI call needs. Runs in the page; the background thread
+    only gets this plain copy (it can't touch the page)."""
     history = [m for m in messages if m["content"]][-HISTORY_LIMIT:]
     while history and history[0]["role"] != "user":  # must start with a user message
         history = history[1:]
-    contents = [
-        types.Content(role="user" if m["role"] == "user" else "model",
-                      parts=[types.Part(text=m["content"])])
-        for m in history
-    ]
     f = messages[-1].get("file")  # the file goes with your newest message
-    if f and f.get("data") and contents and contents[-1].role == "user":
-        contents[-1].parts.append(types.Part.from_bytes(data=f["data"], mime_type=f["mime"]))
-
     search = bool(st.session_state.use_search)
     system = personas()[chat["persona"]]["prompt"] + " " + STYLES[st.session_state.style]
     about = st.session_state.about_me.strip()[:MAX_ABOUT]
@@ -1063,9 +1170,24 @@ def gemini_reply_stream(info):
         system += NO_CURRENT_EVENTS_NOTE
     if f and f.get("mime", "").startswith("audio/"):
         system += " The user's newest message includes an audio recording. Listen to it and reply to what they say."
-    chosen = MODELS[chat["model"]]
-    order = [chosen] + [m for m in MODEL_ORDER if m != chosen]
+    return {"history": [(m["role"], m["content"]) for m in history], "file": f, "system": system,
+            "search": search, "chosen": MODELS[chat["model"]]}
 
+
+def gemini_reply_stream(req, info):
+    """Yield the reply text piece by piece. Retries with a short wait when a model
+    is rate-limited, then falls back to the other models. info["used"] gets the
+    model that answered. Runs in a background thread, so no st.* calls in here."""
+    contents = [
+        types.Content(role="user" if role == "user" else "model", parts=[types.Part(text=text)])
+        for role, text in req["history"]
+    ]
+    f = req["file"]
+    if f and f.get("data") and contents and contents[-1].role == "user":
+        contents[-1].parts.append(types.Part.from_bytes(data=f["data"], mime_type=f["mime"]))
+
+    search, system, chosen = req["search"], req["system"], req["chosen"]
+    order = [chosen] + [m for m in MODEL_ORDER if m != chosen]
     sources = {}
 
     def collect_sources(chunk):
@@ -1124,10 +1246,10 @@ def gemini_reply_stream(info):
     raise last_error or RuntimeError("No model is available right now.")
 
 
-def smooth(pieces):
+def smooth(pieces, speed):
     """Re-slice text into small pieces with a short pause, so it types out
     evenly even when the API sends big chunks at once."""
-    base_step, delay = SPEEDS[st.session_state.speed]
+    base_step, delay = speed
     for piece in pieces:
         n = len(piece)
         step = max(base_step, n // 60)  # very long chunks speed up so we never lag behind
@@ -1137,23 +1259,34 @@ def smooth(pieces):
                 time.sleep(delay)
 
 
-def type_out(pieces, thinking=True):
-    """Show text appearing letter by letter with a blinking cursor.
-    Returns the full text. If it fails midway, the exception propagates."""
-    box = st.empty()
-    if thinking:
-        box.markdown('<span class="thinking">Thinking<span>.</span><span>.</span><span>.</span></span>',
-                     unsafe_allow_html=True)
-    full = ""
+def write_reply(msg, pieces, speed, info, model_label):
+    """Background thread: types the reply into `msg` bit by bit. Because it lives on
+    its own, you can switch to another chat and this one keeps going."""
+    text = ""
     try:
-        for piece in smooth(pieces):
-            full += piece
-            box.markdown(full + " ▌")
-    except Exception:
-        box.markdown(full) if full else box.empty()
-        raise
-    box.markdown(full)  # final text without the cursor
-    return full
+        for piece in smooth(pieces, speed):
+            if msg.get("cancel"):
+                break
+            text += piece
+            msg["content"] = text
+        if msg.get("cancel"):
+            if hasattr(pieces, "close"):
+                pieces.close()
+            msg["content"] = text or "*(Stopped.)*"
+        elif not text:
+            msg["content"] = "Sorry, I got an empty reply. Please try rephrasing."
+    except Exception as exc:  # bad key, rate limit, network, etc.
+        error = f"Sorry, I couldn't reach the AI right now ({type(exc).__name__}: {str(exc)[:200]})"
+        msg["content"] = (text + "\n\n" if text else "") + error
+    notes = []
+    used = info.get("used")
+    if used and used != MODELS[model_label]:
+        notes.append(f"{model_label} was busy or rate-limited, so {MODEL_LABEL.get(used, used)} answered instead.")
+    if info.get("no_search"):
+        notes.append("Web search wasn't available, so I answered without it.")
+    if notes:
+        msg["note"] = " ".join(notes)
+    msg["pending"] = False  # last: tells the page the reply is complete
 
 
 if prompt:
@@ -1165,42 +1298,31 @@ if prompt:
                 m["file"] = {"name": m["file"]["name"], "mime": m["file"]["mime"]}
         user_msg["file"] = upload
     messages.append(user_msg)
-    with st.chat_message("user", avatar=AVATARS["user"]):
-        render_body(user_msg)
 
-    note = None
-    with st.chat_message("assistant", avatar=AVATARS["assistant"]):
-        math_answer = try_math(prompt)  # instant and exact, no API call
-        info = {}
-        try:
-            if math_answer is not None:
-                answer = type_out([math_answer], thinking=False)
-            elif client is None:
-                answer = type_out([chat["bot"].reply(prompt)], thinking=False)
-            else:
-                answer = type_out(gemini_reply_stream(info))
-            if not answer:
-                answer = "Sorry, I got an empty reply. Please try rephrasing."
-                st.markdown(answer)
-        except Exception as exc:  # bad key, rate limit, network, etc.
-            answer = (
-                "Sorry, I couldn't reach the AI right now "
-                f"({type(exc).__name__}: {str(exc)[:200]})"
-            )
-            st.error(answer)
-        used = info.get("used")
-        notes = []
-        if used and used != MODELS[chat["model"]]:
-            notes.append(f"{chat['model']} was busy or rate-limited, so "
-                         f"{MODEL_LABEL.get(used, used)} answered instead.")
-        if info.get("no_search"):
-            notes.append("Web search wasn't available, so I answered without it.")
-        if notes:
-            note = " ".join(notes)
-            st.markdown(f'<span class="fallback-note">⚡ {html.escape(note)}</span>', unsafe_allow_html=True)
-
-    reply = {"role": "assistant", "content": answer}
-    if note:
-        reply["note"] = note
+    info = {}
+    math_answer = try_math(prompt)  # instant and exact, no API call
+    if math_answer is not None:
+        pieces = [math_answer]
+    elif client is None:
+        pieces = [chat["bot"].reply(prompt)]
+    else:
+        pieces = gemini_reply_stream(build_request(), info)
+    reply = {"role": "assistant", "content": "", "pending": True}
     messages.append(reply)
-    st.rerun()  # redraw so Copy / Regenerate / Edit appear
+    threading.Thread(target=write_reply, daemon=True,
+                     args=(reply, pieces, SPEEDS[st.session_state.speed], info, chat["model"])).start()
+    st.rerun()  # redraw: the reply now shows up and keeps filling in
+
+
+@st.fragment(run_every=0.5)
+def watch_background_replies(seen):
+    """Replies keep being written in chats you've switched away from. When one
+    finishes (or is stopped), redraw the page so its ⏳ disappears and it gets saved."""
+    now = {id(m) for c in st.session_state.chats.values() for m in c["messages"] if m.get("pending")}
+    if now != seen:
+        st.rerun()
+
+
+_pending_now = {id(m) for c in st.session_state.chats.values() for m in c["messages"] if m.get("pending")}
+if _pending_now:
+    watch_background_replies(_pending_now)
