@@ -1259,6 +1259,29 @@ def smooth(pieces, speed):
                 time.sleep(delay)
 
 
+def name_chat(c, first_message, temp_title):
+    """Background thread: ask a small, fast model for a short title, like Claude does.
+    Until it answers (or if it can't), the chat keeps the start of your message as its name."""
+    ask = ("Write a short title for a chat that starts with the message below. Use 2 to 5 words, "
+           "sentence case, no quotes, no ending punctuation. Reply with the title only.\n\nMessage:\n"
+           + first_message[:500])
+    for thinking in (types.ThinkingConfig(thinking_level="MINIMAL"), None):
+        try:
+            result = client.models.generate_content(
+                model=MODEL_ORDER[-1],  # the lightest model
+                contents=ask,
+                config=types.GenerateContentConfig(max_output_tokens=30, thinking_config=thinking),
+            )
+            title = (result.text or "").strip().split("\n")[0]
+            title = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", title)  # [text](link) -> text
+            title = re.sub(r"[\[\]()*_`~<>#]", "", title).strip(" .\"'")[:40]
+            if title and c["auto_title"] and c["title"] == temp_title:  # not renamed or replaced meanwhile
+                c["title"] = title
+            return
+        except Exception:
+            continue
+
+
 def write_reply(msg, pieces, speed, info, model_label):
     """Background thread: types the reply into `msg` bit by bit. Because it lives on
     its own, you can switch to another chat and this one keeps going."""
@@ -1311,6 +1334,8 @@ if prompt:
     messages.append(reply)
     threading.Thread(target=write_reply, daemon=True,
                      args=(reply, pieces, SPEEDS[st.session_state.speed], info, chat["model"])).start()
+    if client and math_answer is None and chat["auto_title"] and sum(m["role"] == "user" for m in messages) == 1:
+        threading.Thread(target=name_chat, daemon=True, args=(chat, prompt, chat["title"])).start()
     st.rerun()  # redraw: the reply now shows up and keeps filling in
 
 
