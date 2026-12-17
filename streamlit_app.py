@@ -18,6 +18,7 @@ import secrets
 import tempfile
 import threading
 import time
+import zlib
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -522,6 +523,8 @@ html, body, .stApp, .stMarkdown, p, label, button, textarea { font-family: 'Inte
   [data-testid="stSidebar"] [data-testid="stColumn"]:not(:first-child) { flex: 0 0 auto !important; width: 2.6rem !important; }
 }
 
+.st-key-prefs_writer { position: absolute; width: 0; height: 0; overflow: hidden; opacity: 0; pointer-events: none; }
+
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 """
@@ -645,8 +648,8 @@ def new_chat():
         "messages": [dict(GREETING_MSG)],
         "bot": ChatBot(),     # each chat has its own memory for the offline bot
         "pinned": False,
-        "persona": cur["persona"] if cur else DEFAULT_PERSONA,
-        "model": cur["model"] if cur else DEFAULT_MODEL,
+        "persona": cur["persona"] if cur else st.session_state.get("pref_persona", DEFAULT_PERSONA),
+        "model": cur["model"] if cur else st.session_state.get("pref_model", DEFAULT_MODEL),
         "editing": False,
         "tips": random.sample(SUGGESTION_POOL, 4),
         "uid": secrets.token_hex(6),   # stable id used when chats are saved
@@ -778,6 +781,83 @@ def import_data(data):
         added += 1
     return added
 
+
+# --------------------------------------------------------------------------
+# Remembered settings: kept in this browser (cookies), so they come back next visit
+# --------------------------------------------------------------------------
+
+PREF_COOKIE = "nova_p"   # nova_p0, nova_p1, ... (a cookie holds ~4 KB, so long settings are split)
+PREF_CHUNK, PREF_MAX = 1800, 5400
+
+
+def read_pref_cookies():
+    """Returns the saved text, "" if there is none yet, or None if cookies can't be read."""
+    try:
+        cookies = st.context.cookies
+    except Exception:
+        return None
+    parts = []
+    while f"{PREF_COOKIE}{len(parts)}" in cookies and len(parts) < 6:
+        parts.append(cookies[f"{PREF_COOKIE}{len(parts)}"])
+    return "".join(parts)
+
+
+def decode_prefs(text):
+    try:
+        data = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        data = zlib.decompressobj().decompress(data, 100000)  # size-capped
+        out = json.loads(data.decode("utf-8"))
+        return out if isinstance(out, dict) and out.get("v") == 1 else {}
+    except Exception:
+        return {}
+
+
+def encode_prefs(prefs):
+    raw = json.dumps(prefs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode().rstrip("=")
+
+
+def apply_prefs(d):
+    """Put saved settings into the session, checking every value."""
+    ss = st.session_state
+    if d.get("theme") in THEMES:
+        ss.theme = d["theme"]
+    if d.get("style") in STYLES:
+        ss.style = d["style"]
+    if d.get("speed") in SPEEDS:
+        ss.speed = d["speed"]
+    if isinstance(d.get("search"), bool):
+        ss.use_search = d["search"]
+    if isinstance(d.get("about"), str):
+        ss.about_me = d["about"][:MAX_ABOUT]
+    if isinstance(d.get("personas"), dict):
+        for name, p in list(d["personas"].items())[:MAX_CUSTOM_PERSONAS]:
+            if isinstance(name, str) and isinstance(p, dict):
+                add_custom_persona(name, str(p.get("icon", "")), str(p.get("prompt", "")))
+    if d.get("persona") in personas():
+        ss.pref_persona = d["persona"]
+    if d.get("model") in MODELS:
+        ss.pref_model = d["model"]
+
+
+def reset_prefs():
+    ss = st.session_state
+    ss.update(theme=DEFAULT_THEME, style="Balanced", speed="Normal", use_search=False, about_me="")
+    ss.pop("custom_personas", None)
+    ss.pop("pref_persona", None)
+    ss.pop("pref_model", None)
+
+
+if "prefs_loaded" not in st.session_state:  # once per visit, before any widget exists
+    st.session_state.prefs_loaded = True
+    _saved = read_pref_cookies()
+    st.session_state.prefs_ok = _saved is not None
+    if _saved:
+        apply_prefs(decode_prefs(_saved))
+if st.session_state.pop("_reset_prefs", False):
+    reset_prefs()
+    for _c in st.session_state.get("chats", {}).values():
+        _c["persona"], _c["model"] = DEFAULT_PERSONA, DEFAULT_MODEL
 
 if "chats" not in st.session_state:
     reset_chats()
@@ -964,6 +1044,13 @@ with st.sidebar:
                      placeholder="e.g. My name is Sam, I'm in 9th grade and I love space.")
         st.toggle("🌐 Search the web", key="use_search", disabled=client is None,
                   help="Lets Gemini use Google Search for current information and show its sources.")
+        if st.session_state.get("prefs_ok"):
+            st.caption("Your settings, personalities and 'About you' are remembered in this browser.")
+            if st.session_state.get("prefs_too_big"):
+                st.warning("That's more than this browser can remember. Shorten your personalities or 'About you'.")
+            if st.button("↺ Reset all settings", key="reset_prefs"):
+                st.session_state._reset_prefs = True
+                st.rerun()
 
     with st.popover("ℹ️ About"):
         st.markdown(
@@ -1351,3 +1438,40 @@ def watch_background_replies(seen):
 _pending_now = {id(m) for c in st.session_state.chats.values() for m in c["messages"] if m.get("pending")}
 if _pending_now:
     watch_background_replies(_pending_now)
+
+
+def save_prefs_in_browser():
+    """Writes the settings into cookies using a tiny hidden page. It is drawn on every run
+    with the same content, so the browser only runs it when something actually changed."""
+    if not st.session_state.get("prefs_ok"):
+        return
+    ss = st.session_state
+    encoded = encode_prefs({"v": 1, "theme": ss.theme, "style": ss.style, "speed": ss.speed,
+                            "search": bool(ss.use_search), "about": ss.about_me,
+                            "personas": ss.get("custom_personas", {}),
+                            "persona": chat["persona"], "model": chat["model"]})
+    ss.prefs_too_big = len(encoded) > PREF_MAX
+    if ss.prefs_too_big:
+        return
+    chunks = [encoded[i:i + PREF_CHUNK] for i in range(0, len(encoded), PREF_CHUNK)]
+    page = """<script>
+    const chunks = %s;
+    try {
+      const doc = window.parent.document;
+      const secure = window.parent.location.protocol === "https:" ? "; Secure" : "";
+      for (let i = 0; i < 6; i++) {
+        const base = "nova_p" + i + "=";
+        doc.cookie = i < chunks.length
+          ? base + chunks[i] + "; max-age=31536000; path=/; SameSite=Lax" + secure
+          : base + "; max-age=0; path=/";
+      }
+    } catch (e) {}
+    </script>""" % json.dumps(chunks)
+    with st.container(key="prefs_writer"):
+        if hasattr(st, "iframe"):
+            st.iframe(page, height=1)
+        else:
+            components.html(page, height=1)
+
+
+save_prefs_in_browser()
